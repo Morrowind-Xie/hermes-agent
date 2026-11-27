@@ -3,6 +3,108 @@
 > **时间线索**：最新的记录在最顶端，按时间倒序排列。
 
 ---
+## 2026-11-27（第四十五轮）: 同步上游 1915 提交（1 处真冲突）+ 修好一条静默失效的脱敏导入
+
+### 背景（数字）
+
+- **新的稳定 tag**：`v0.23.4`（2026-11-23 23:04 −08，`8fc03744473` `fix(cron): conversational /blueprint keeps the blueprint's skills`），未并入 HEAD，距 tip **1090** 提交。本轮只跨越 **1 个**稳定 tag；`v0.23.3` 及更早已是祖先（merge-base→tag 825 提交 + tag→tip 1090 = 1915）。
+- 上游 tip：`1d15aad1dfa`（2026-11-27 02:01 −05）`fix(gateway-migrate): deduplicate system launchd check and record unknown stop state`；上次同步点 `242315ce571`（2026-11-20 18:57）。
+- `git rev-list --count HEAD..origin/main` / `origin/main..HEAD` = **1915 / 161**（本轮比上轮 4702 小得多）。
+- 差异规模：**1676 files changed, 103148 insertions(+), 7118 deletions(-)**。
+- 热点目录：`tests` 374、`plugin-catalog` 368（新增 171）、`apps` 244（desktop `src` 178 + `electron` 44）、`hermes_cli` 147、`contributors` 97、`gateway` 62、`web` 49、`agent` 45、`plugins` 45、`website` 48、`scripts` 35、`tools` 32。
+- 上游**删除 11 个文件**（全部与我方无交集）：`agent/gemini_native_adapter.py`（改名 → `agent/gemini_model_family.py` + 新增 `agent/gemini_urls.py`）、`plugins/model-providers/gemini/plugin.yaml`（整个 provider 插件退役）、`plugins/model-providers/solstice/{__init__,plugin.yaml,transport}.py`、`plugin-catalog/unibaseio-membase.yaml`、`web/public/fonts/` 6 个 `.woff2`。
+
+### 流程
+
+1. **预检**：`dirty=0`、`main == fork/main == c50514ff7bf`；gateway PID **447** / webui PID **448**，均 active/running、NRestarts=0；无 electron 进程（桌面端未运行）；8 个 profile（default + coding/exam/fitness/invest/music/topic1/work）。
+2. **回滚包**（R12）：`/tmp/rb/20261127-152413`（20 项：8 个 profile 的 `.env`+`config.yaml`、默认 `.env`/`config.yaml`、`gateway_state.json`、`unit.service`、`unit.webui.service`、`state.txt`）。
+3. **冲突预演**：`git merge-tree --write-tree --name-only main origin/main` → `RC=1`，**1 个冲突文件** `hermes_cli/cli_chat_turn_mixin.py`（预演与实跑逐字一致）。
+4. **合并**：`git merge origin/main --no-edit --no-verify` → 14 个文件 `Auto-merging`，1 个 `CONFLICT`；merge commit **`473313d66fc`**；冲突标记 `0`。
+5. **R5 逐行存活校验**（脚本 `/tmp/sync45/verify_private.py`）：`BASE=242315ce571` `REF=c50514ff7bf` → **checked_total=2427 / missing_total=0**（44 个私有 delta 文件，含 2 个私有测试与全部 plugins）。
+6. **R6 语义复核**：见下节（13 个重叠文件逐个过）。
+7. **验证链（全串行）**：pytest 批1（私有 5 文件）→ pytest 批2（重叠热点 9 文件）→ `uv lock --check` → `pnpm install --frozen-lockfile` → desktop typecheck → desktop eslint `--quiet` → 定向 vitest → web build → desktop build → R4/R7 探针。脚本 `/tmp/sync45/verify_all.sh`（日志 `/tmp/sync45/verify.log`）。
+
+### 冲突与取舍
+
+**唯一冲突 `hermes_cli/cli_chat_turn_mixin.py` 是「同锚点竞争」**：我方 `_bridge_platform = None` / `_bridge_chat_id = None` 插在 `_last_turn_result = None` 之后；上游本轮把 **95 行 OSC 7501 程序状态**方法（`_report_program_status` / `_write_program_status` / `_clear_program_status` / `_program_prompt_status` / `_sync_program_status`）插在同一位置。**两侧都保留**：我方 2 个类属性在前，上游方法块随后（冲突体量 9 行 vs 95 行，无一行被改写，因此 R5 白名单本轮为空）。
+
+**顺带修好一条静默失效的脱敏导入（既存 bug，非本轮引入）**：`plugins/platforms/dingtalk/adapter.py:1002` 原本 `from tools.send_message_tool import _error as _redact_error`，而该模块**在合并前就已不存在**（上游更早的 `f8acc26834b refactor(gateway): outbound send files move from tools/ to gateway/outbound/` 搬走了它）。外层 `except Exception` 把 `ImportError` 吞掉 → DingTalk webhook 发送失败时**静默降级为未脱敏的错误文本**（同函数 1042 行的 OpenAPI 分支早就在用 `gateway.outbound.send._error`）。已改成同一导入，实测 `_error(...)` 返回 `{'error': '... access_token=***'}`。这正是 R6 第三条所指「上游搬走 helper，py_compile 与 typecheck 都发现不了」的形态。
+
+### R6 语义复核结论（13 个重叠文件）
+
+| 文件 | 复核结论 |
+|---|---|
+| `hermes_cli/cli_chat_turn_mixin.py`（我方 +42 / 上游 +105） | `turn.user_message = message` 在 **220**（`message` 定义于 198，含 `_chat_route_images` 与 surrogate 清洗，赋值在前 ✓）；bridge 镜像块在 `_chat_render_turn` **676-705**，位于 mute 早退（674 `return None`）之后、上游 `_program_turn_outcome/_sync_program_status`（737-738）与 `_ring_bell`（739）之前 —— 顺序符合「bridge 先镜像、再报程序状态」✓ |
+| `gateway/run_turn.py`（我方 +76/−1 / 上游 +1/−2） | `message_text` **281 赋值** → `bridge_user_msg=message_text` **343 使用**（同函数、赋值在前 ✓）；上游把 `scoped_turn_actor(...)` 换成 `self._follow_up_turn_scope(...)` 只影响 1762 的 follow-up 分支，我方 bridge 段未引用该符号 ✓ |
+| `agent/auxiliary_client.py`（我方 +13 / 上游 +25/−31） | 上游把 `agent.gemini_native_adapter` 改名 `agent.gemini_model_family`、Gemini 原生传输改走 profile `create_client()` + `HERMES_ASYNC_CLIENT`；我方私有 delta 零引用（grep 确认）✓；`_PROVIDER_VISION_MODELS` 里的 `xiaomi` 一行未受影响 |
+| `agent/reasoning_effort.py`（我方 +7 / 上游 +23） | Xiaomi MiMo wire 词汇私有块与上游新增不在同一区间 ✓ |
+| `apps/desktop/electron/main.ts`（我方 +20 / 上游 +106/−173） | `describeLinuxInputMethod` 导入在 **107**、`INPUT_METHOD_REPORT` 在 **2189**（原 2170），IME 上报段完好 ✓；上游删的 `cli-provision` / `main-window-lifecycle` / `preview-guest-escape` 三个 import 我方未引用；`hud-windowing.ts` 仍在上游树 ✓ |
+| `apps/desktop/electron/bootstrap-platform.ts`（我方 +192/−1 / 上游 +6/−6） | 上游把 SSH 判定挪进 `platform === 'linux'` 分支；我方 `describeLinuxInputMethod` 不读 `SSH_*`、不依赖 `detectRemoteDisplay` 返回值（grep 确认），`linuxOzoneBackend` 导入仍在 ✓ |
+| `apps/desktop/electron/bootstrap-platform.test.ts`（我方 +150 / 上游 +16/−6） | 20 tests 全过（vitest 实测）✓ |
+| `hermes_cli/cli_tui_runtime_mixin.py`（+35）、`cli_init_mixin.py`（+7）、`cli.py`（+6/−1） | bridge 启动恢复 / 初始化 / 状态字段自动合并，无上游改动区间重叠 ✓ |
+| `locales/en.yaml` / `zh.yaml`（各 +1） | 自动合并，文案键未冲突 ✓ |
+| `tests/fixtures/provider_wire_snapshot.json`（我方 +3 / 上游 +23/−5） | 我方加 `mimo-v2-pro.reasoning_effort`（11538+ 行），上游改 `solstice` 段（10055–10130 行），不同段；`test_auxiliary_error_policy`、`test_gemini_*` 等 9 文件 412 tests 全过（快照自洽）✓ |
+
+上游**完全未触碰**的私有 delta 面（本轮最大利好）：`tui_gateway/methods_slash.py`（`/kimi` `/ds` 别名重放补丁）、`hermes_cli/commands.py`、`apps/desktop/src/lib/desktop-slash-registry.json`、`plugins/platforms/dingtalk/adapter.py`（上游 0 改动）、`gateway/platforms/base.py`（`read_httpx_body_with_limit` 未变）、`hermes_cli/main_desktop.py`、`tests/hermes_cli/test_gui_command.py`、`plugins/web/kimi/*`、`hermes_cli/cli_bridge_mixin.py`、`scripts/patch-assistant-ui-render-loop.mjs`。
+
+### 环境 / 依赖变化（本波）
+
+| 项 | 变化 |
+|---|---|
+| `pyproject.toml` / `uv.lock` / `pm/lock.json` | **全部未变** → 不需要 `uv sync`、不需要重装 Python 依赖 |
+| `package.json` / `pnpm-lock.yaml` / `pnpm-workspace.yaml` | **全部未变** → `.pnpm` 仍 1121、`electron` 链接完好；`@assistant-ui/core` 仍 pin **0.2.23**（render-loop 补丁仍必需） |
+| `lefthook.yml` | 唯一非代码变更：`just` 模板改为 `env -u GIT_DIR git rev-parse --show-toplevel`（修 linked worktree） |
+| 8 个 home 的 `config.yaml` | 无需迁移：`gemini:` 只出现在 **`tts:` 段**（`tts.provider: edge`），与退役的 gemini **模型 provider 插件**无关；8 个 home 无一使用 `provider: gemini` |
+
+### 验证结果（全串行，可复算）
+
+| 项 | 结果 |
+|---|---|
+| pytest 批1（quick_alias_mirror / kimi / dingtalk / test_gui_command / xiaomi） | **5 files / 139 passed / 0 failed / 20 skipped**（macos+windows lane）3.8s |
+| pytest 批2（auxiliary_client / auxiliary_error_policy / provider_supplied_client / gemini_thinking_config / gemini_native_reservation / gemini_fast_fallback / google_cutover_surface / interrupt_requeue_image_payload / chat_turn_streaming_tts_arming） | **9 files / 412 passed / 0 failed**，40.3s（12 workers） |
+| `uv lock --check` | **rc=0**（355 packages，481ms） |
+| `pnpm install --frozen-lockfile` | **RC=0**（154ms）；`.pnpm` **1121**、`electron_link=ok` |
+| desktop `typecheck`（4 个 tsc project + electron-builder.config.cjs） | **RC=0** |
+| desktop `eslint src/ electron/ --quiet` | **RC=0**（0 error） |
+| 定向 vitest（bootstrap-platform 20 tests + runtime-repository 11 tests） | **2 files / 31 tests passed**，8.6s |
+| web build | **RC=0**（4.73s，产出 `hermes_cli/web_dist/index.html`） |
+| desktop build | **RC=0**（`electron-main.mjs` 3.2mb + 两个 preload） |
+| R7 bridge 探针 | `('_handle_bridge_command', True) 44` ✓ |
+| R4 `/kimi` `/ds` 探针 | `('model','kimi-k3.1-pro --provider kimi-coding-cn')` / `('model','deepseek-flash --provider deepseek')` ✓ |
+| render-loop 补丁 | `MARKER=1`、根 `node_modules` 无 `@assistant-ui`（真 applied，非假阳性）✓ |
+| `health: allow BLE001` 白名单 | `tui_gateway/methods_slash.py` 仍 1 处 ✓ |
+| 冲突标记 | `git grep -c '^<<<<<<< '` → **0** ✓ |
+
+### 事故：Cline 的 PTY 通道再次整体失效（第四十四轮事故①复现）
+
+合并完成后约 10 次 `run_commands` 全部 300s 无输出，连 `echo hello` 都不返回，而 `editor` 写文件、`read_files` 全部正常 —— **与第四十四轮事故①完全同型**。本轮新增两条可用经验：
+
+1. **`setsid nohup bash <script> </dev/null >/dev/null 2>&1 & disown` 能把工作推离坏掉的 PTY**：脚本自身 `exec > /tmp/...log 2>&1`，之后只靠 `read_files` 轮询即可，8 步验证链一次跑完（16:05:49 → 16:09:07，3 分 18 秒）。
+2. **不要用 `pkill -f 'run_tests.sh'` 这种自匹配模式**：`bash -c "pkill -f 'run_tests.sh' …"` 的命令行本身含该字符串 → pkill 会杀掉自己所在的 shell，把终端彻底搞死。要杀就写精确 PID 或用 `[r]un_tests.sh` 方括号技巧。
+
+结论仍是第四十四轮那句：**工具超时但文件通道正常时，先怀疑 PTY，不要让用户去查 git/磁盘**。
+
+### 下次同步的注意点
+
+1. **`cli_chat_turn_mixin.py` 会持续冲突**：上游的 OSC 7501 程序状态方法就驻在 `_last_turn_result` 之后，正好是我们放 `_bridge_platform/_bridge_chat_id` 的锚点。下轮若仍是同型冲突，解法固定为「我方 2 行在上、上游方法块在下」；若想彻底消掉冲突，可把 bridge 状态字段挪到类头更上方（例如 `class CLIChatTurnMixin:` 的 docstring 之后立刻声明）。
+2. **上游正在把 provider 硬编码分支改成 profile 契约**：`agent/gemini_native_adapter.py` → `gemini_model_family.py`，Gemini 原生传输改由 `ProviderProfile.create_client()` + `strict_client` + `HERMES_ASYNC_CLIENT` 提供（`agent/auxiliary_client.py` 已跟进）。我方 `plugins/model-providers/{custom,xiaomi}` 目前只继承 `ProviderProfile`、不实现 `create_client`，因此 `auxiliary_chain=True` 分支会回落旧路径 —— **若将来要给 Xiaomi 做原生传输，必须按新契约实现**。
+3. **`tools/send_message_*` 已不存在**：任何「发送」相关 helper 现在都在 `gateway/outbound/`（`send.py` re-export 了 `senders._error`）。我方旧注释/导入里若还有 `send_message_tool`，一律改到 `gateway.outbound.send`。本轮已修 1 处（dingtalk）。
+4. **`tests/agent/test_reasoning_carriers.py` 已被上游删除**（本轮 R2 的定向命令曾因它报 `no such test path`）。选测试文件前先用 `[ -f ]` 过滤。
+5. 上游 `web/public/fonts/` 删了 6 个 woff2 → 本机 `web build` 已重新产出 `hermes_cli/web_dist/`；若桌面端/网页端显示字体异常，先确认这次 build 是否被部署。
+
+### 待办
+
+1. **【未做】gateway / webui 未重启**：两者仍在跑合并前的代码（gateway `MainPID=447`、webui `MainPID=448`、`gateway_state.json` 显示 `8 profiles` 健康）。**因为 weixin 桥是用户正在使用的通道**（R11 先例），未自动重启。需要生效时按 R9：
+   ```bash
+   systemctl --user restart hermes-gateway.service
+   systemctl --user show hermes-gateway.service -p ActiveState -p SubState -p MainPID -p NRestarts
+   journalctl --user -u hermes-gateway --since '3 min ago' --no-pager | tail -40
+   ```
+   若 `SubState=auto-restart` 或 `NRestarts` 在涨，立刻 `systemctl --user stop` 再查 `ExecStart`。
+2. **【未做】桌面端未重建安装包**：`desktop build` 只产出 `.dist-build-*` 的 dist 目录，未跑 `pnpm run pack`/`dist`；如需更新本地安装的 AppImage/deb，另行执行。
+3. **【临时物】** `/tmp/sync45/`（R5 脚本 `verify_private.py`、验证脚本 `verify_all.sh`+`verify.log`、探针 `probes.sh`+`probes.txt`）、`/tmp/rb/20261127-152413/`（回滚包）、`/tmp/o.py` `/tmp/b.py` `/tmp/t.py` `/tmp/m.py`（冲突三方合并预演）。
+
+
 ## 2026-11-21（第四十四轮）: 同步上游 4702 提交（零文本冲突）+ 上游存储层整包重组
 
 ### 背景（数字）
