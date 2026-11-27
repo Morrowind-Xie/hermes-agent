@@ -175,3 +175,31 @@ ln -sf ~/.hermes/tools/just-1.59.0-linux-x64/just ~/.local/bin/just   # ~/.local
 
 
 **不要点桌面端的 "Install Hermes locally"**：它跑官方 `install.sh` 分阶段流程，会克隆**上游**仓库到 `~/.hermes/hermes-agent`（不是本 fork），留成半成品后会让桌面端一直卡在首次运行界面（2026-09-26 已发生一次，清除见第九轮日志）。
+
+## R15 · Cline 终端里跑 `scripts/run_tests.sh` 会把终端 shell exec 掉（2026-11-27 定案）
+
+**症状**：跑完 `scripts/run_tests.sh` 后 `run_commands` 连续多次 300s 无输出，连 `echo hello` 都不返回；`editor` / `read_files` 全部正常；Kill All Terminals 立刻恢复。第四十四、四十五轮各踩一次。
+
+**根因**（不是机器问题：实测 PTY `22/4096`、僵尸/挂起进程 `0/0`、负载 1.42）：Cline 的交互 shell 里 `__HERMES_ACTIVATED` 永远是 unset → `scripts/_activation.sh:90` 的 `hermes_activation_current` 返回 1 → `scripts/run_tests.sh:243` 执行
+
+```bash
+exec "$SCRIPT_DIR/run-in-hermes-env" "$BASH" "${BASH_SOURCE[0]}" "$@"
+```
+
+`scripts/run-in-hermes-env:32` 再 `exec "$@"` → **那个带 `shellIntegration-bash.sh` 的 bash 进程被替换成测试解释器**。VS Code 的“命令结束”标记由该 shell 发出，进程没了 → 标记永不到达 → 每条命令都按超时处理。⚠ **命令实际都执行了**（日志文件照样生成、git 状态正确），只是回执丢失。
+
+**规则**：
+
+1. **`scripts/run_tests.sh` 与任何 build 一律后台跑，不要占 Cline 终端**：
+
+   ```bash
+   setsid nohup bash -c 'cd <repo> && scripts/run_tests.sh <paths> > /tmp/x.log 2>&1' </dev/null >/dev/null 2>&1 & disown
+   ```
+
+   之后**只用 `read_files` 轮询 `/tmp/x.log`**（脚本内可再 `exec > log 2>&1`）。2026-11-27 实测：8 步验证链（pytest×2 → `uv lock --check` → `pnpm install` → typecheck → eslint → vitest → web build → desktop build）一次跑完，3 分 18 秒。
+2. **不要 `pkill -f 'run_tests.sh'`**：`bash -c "pkill -f 'run_tests.sh'"` 的命令行自身含该字符串 → pkill 杀掉自己所在的 shell，终端彻底失联。要杀就写精确 PID 或用 `[r]un_tests.sh` 方括号技巧。
+3. **状态变更命令（`git commit` / `git push` / `systemctl restart`）执行后先核验再重试**：回执丢失 ≠ 没执行。核验用 `git log -1 --format='%h %s'`、`git rev-parse fork/main`、`systemctl --user show … -p ActiveState -p SubState -p MainPID`，或看命令自己写的日志文件。
+4. **恢复**：VS Code 里 Kill All Terminals（或重启窗口）。新 shell 会带 `--init-file …/shellIntegration-bash.sh` 重新注入标记，立即恢复。
+
+**判断口诀**：`run_commands` 全部超时 + `editor`/`read_files` 正常 → **先怀疑 PTY / shell 被 exec**，不要怀疑 git、磁盘、负载（这三项实测都正常）。与第四十四轮事故①同型，已两次复现。
+

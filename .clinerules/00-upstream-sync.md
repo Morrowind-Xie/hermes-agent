@@ -40,6 +40,7 @@ git merge-base --is-ancestor "$tag" HEAD && echo "SYNCED  $tag" || echo "NEW STA
 4. **逐行存活校验**（R5，不可省）：确认本地私有改动没被静默丢弃。
 5. **语义复核**：按 `10-fork-private-deltas.md` 的重叠文件清单逐个查（**零文本冲突 ≠ 零复核**）。
 6. **全串行验证链**：pytest → `uv lock --check` →（如需要）`pnpm install --frozen-lockfile`（**必须前置 `PATH=$HOME/.hermes/tools/node-26.12.1-linux-x64/bin:$HOME/.hermes/tools/pnpm-12.15.0-linux-x64/bin:$PATH`，见 `20-pm-and-runtime.md` R14**；lockfile 体系变化时还要先清空旧 `node_modules`）→ `typecheck` → **`eslint`** → 定向 vitest →（如需要）web build → desktop build。
+   ⚠ 长任务（pytest / build）一律按 `20-pm-and-runtime.md` R15 放后台（`setsid nohup … > log 2>&1 &`）+ 日志轮询，**不要在 Cline 终端前台跑** —— `run_tests.sh:243` 的 `exec` 会把终端 shell 换成测试解释器，其后所有 `run_commands` 丢回执。
 7. **写日志 + 推送**：`DEVELOPMENT_LOG.md` 顶部新增条目，然后 `git push fork main`。
 
 ## R3 · 验证节奏与不可跳过的项
