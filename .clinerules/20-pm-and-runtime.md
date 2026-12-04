@@ -130,7 +130,7 @@ ExecStart=<repo>/.hermes/bin/hermes dashboard --port 9119 --no-open
   - ⚠ **该目录会被 PM 重布局**（2026-11-13 实测）：PM 重新装 tools 时把二进制直接放到目录根（`pnpm`、`dist/`、`package.json`），**`node_modules/` 与 `bin/` 都不再有** → 我们的 `bin/pnpm` symlink 随之消失，`pnpm --version` 回落到系统 `/usr/local/bin/pnpm` 的 **10.28.2** → `ERR_PNPM_UNSUPPORTED_ENGINE`（`expected ^12, got 10.28.2`）。**修法**：`mkdir -p <dir>/bin && ln -sf ../pnpm <dir>/bin/pnpm && ln -sf ../pnpm <dir>/bin/pnpx`。
 - 系统 `/usr/local/bin/pnpm` 是 **10.28.2，不满足**；只有 PATH 前缀正确时才不会被它抢先。
 
-**规则**：安装 + 运行 tsc/eslint/vitest/build 一律用同一条 PATH 前缀：
+**规则**：安装 + 运行 tsc/oxlint/vitest/build 一律用同一条 PATH 前缀：
 
 ```bash
 export PATH="$HOME/.hermes/tools/node-26.12.1-linux-x64/bin:$HOME/.hermes/tools/pnpm-12.15.0-linux-x64/bin:$PATH"
@@ -161,6 +161,8 @@ pnpm install --frozen-lockfile          # → .pnpm = 1121
 
 **实测（2026-11-13 第四十三轮）**：同版本；清理重装 5.5s → `.pnpm` 1121，`MARKER=1`（store 里的补丁仍在，postinstall 打印 `already applied` 是**真**的，不是假阳性 —— 假阳性只在根 `node_modules` 有陈旧 `@assistant-ui` 时出现）。随后 desktop `typecheck` 0 error、`eslint --quiet` RC=0、vitest 30 passed、web/ui-tui typecheck+lint 全 RC=0、web build 5.08s、desktop build 51.19s。
 
+**实测（2026-12-04 第四十六轮，eslint→oxlint 切换）**：lockfile 变了（757 行）→ 清树重装 `11.8s` → `.pnpm` **1107**（比上轮的 1121 少 14，因为 eslint 全家 + globals 被删，换了 `oxlint 1.94.0`/`oxlint-tsgolint`/`tsrs`），`electron` 链接完好，postinstall 打印 `✓ assistant-ui render-loop patch: applied`。8 步链总耗时 **2 分 59 秒**：pytest 352 passed → `uv lock --check` → pnpm → typecheck → lint → vitest 20 passed → web build 6.44s → desktop build。`.pnpm` 的期望值随 lockfile 变，**判据是 `electron`/`react` 等 symlink 不断链**，不是那个数字。
+
 **历史（npm 时代，仅作回滚材料）**：2026-10-30 ~ 11-05 用 `~/.hermes/tools/npm-12.0.2-linux-x64` + `engines.npm = "<11.10.0 || >=11.17.0"`，`npm ci` = 1288 包 / 44s。上游已删掉 `engines.npm` 与那份 `.npmrc`，**不要再照那套执行**。
 
 **pre-commit 的 lint python（2026-11-13 改形）**：上游把 `lefthook.yml` 的 `lint python` 从 `ruff check …` 改成 **`just ruff {staged_files}`**（`justfile` 里 `ruff +files:` 再转 `scripts/hermes-python -m scripts.code_health.ruff_runner check --config ruff.pre-commit.toml`）。`just` 不在 PATH 时 commit 会以 `sh: 1: just: not found` / exit 127 失败。已装 shim：
@@ -171,7 +173,7 @@ ln -sf ~/.hermes/tools/just-1.59.0-linux-x64/just ~/.local/bin/just   # ~/.local
 
 `~/.local/bin/ruff` 的旧 shim 仍可保留（`just ruff` 走的是 `scripts/hermes-python`，不依赖它）。实测（2026-11-13）`just ruff` 打印 `All checks passed!`。
 
-⚠ 同步会整体 stage 数千文件时，lefthook 会检查**全部** staged 文件（不只是你改的那几个），上游旧代码在新 pin 下可能命中新规则（2026-10-17 实测 3 处 UP：`Optional["threading.Event"]`、`Dict`、`timezone.utc`）。大合并仍建议 `--no-verify`，但**独立的定向 typecheck/eslint 一步都不能省**。
+⚠ 同步会整体 stage 数千文件时，lefthook 会检查**全部** staged 文件（不只是你改的那几个），上游旧代码在新 pin 下可能命中新规则（2026-10-17 实测 3 处 UP：`Optional["threading.Event"]`、`Dict`、`timezone.utc`）。大合并仍建议 `--no-verify`，但**独立的定向 typecheck/lint 一步都不能省**。
 
 
 **不要点桌面端的 "Install Hermes locally"**：它跑官方 `install.sh` 分阶段流程，会克隆**上游**仓库到 `~/.hermes/hermes-agent`（不是本 fork），留成半成品后会让桌面端一直卡在首次运行界面（2026-09-26 已发生一次，清除见第九轮日志）。
@@ -196,7 +198,7 @@ exec "$SCRIPT_DIR/run-in-hermes-env" "$BASH" "${BASH_SOURCE[0]}" "$@"
    setsid nohup bash -c 'cd <repo> && scripts/run_tests.sh <paths> > /tmp/x.log 2>&1' </dev/null >/dev/null 2>&1 & disown
    ```
 
-   之后**只用 `read_files` 轮询 `/tmp/x.log`**（脚本内可再 `exec > log 2>&1`）。2026-11-27 实测：8 步验证链（pytest×2 → `uv lock --check` → `pnpm install` → typecheck → eslint → vitest → web build → desktop build）一次跑完，3 分 18 秒。
+   之后**只用 `read_files` 轮询 `/tmp/x.log`**（脚本内可再 `exec > log 2>&1`）。2026-11-27 实测：8 步验证链（pytest×2 → `uv lock --check` → `pnpm install` → typecheck → oxlint → vitest → web build → desktop build）一次跑完，3 分 18 秒。
 2. **不要 `pkill -f 'run_tests.sh'`**：`bash -c "pkill -f 'run_tests.sh'"` 的命令行自身含该字符串 → pkill 杀掉自己所在的 shell，终端彻底失联。要杀就写精确 PID 或用 `[r]un_tests.sh` 方括号技巧。
 3. **状态变更命令（`git commit` / `git push` / `systemctl restart`）执行后先核验再重试**：回执丢失 ≠ 没执行。核验用 `git log -1 --format='%h %s'`、`git rev-parse fork/main`、`systemctl --user show … -p ActiveState -p SubState -p MainPID`，或看命令自己写的日志文件。
 4. **恢复**：VS Code 里 Kill All Terminals（或重启窗口）。新 shell 会带 `--init-file …/shellIntegration-bash.sh` 重新注入标记，立即恢复。

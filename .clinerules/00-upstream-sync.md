@@ -39,7 +39,7 @@ git merge-base --is-ancestor "$tag" HEAD && echo "SYNCED  $tag" || echo "NEW STA
 3. **合并**：`git merge origin/main --no-edit`，逐文件解冲突（原则见 `10-fork-private-deltas.md`）。
 4. **逐行存活校验**（R5，不可省）：确认本地私有改动没被静默丢弃。
 5. **语义复核**：按 `10-fork-private-deltas.md` 的重叠文件清单逐个查（**零文本冲突 ≠ 零复核**）。
-6. **全串行验证链**：pytest → `uv lock --check` →（如需要）`pnpm install --frozen-lockfile`（**必须前置 `PATH=$HOME/.hermes/tools/node-26.12.1-linux-x64/bin:$HOME/.hermes/tools/pnpm-12.15.0-linux-x64/bin:$PATH`，见 `20-pm-and-runtime.md` R14**；lockfile 体系变化时还要先清空旧 `node_modules`）→ `typecheck` → **`eslint`** → 定向 vitest →（如需要）web build → desktop build。
+6. **全串行验证链**：pytest → `uv lock --check` →（如需要）`pnpm install --frozen-lockfile`（**必须前置 `PATH=$HOME/.hermes/tools/node-26.12.1-linux-x64/bin:$HOME/.hermes/tools/pnpm-12.15.0-linux-x64/bin:$PATH`，见 `20-pm-and-runtime.md` R14**；lockfile 体系变化时还要先清空旧 `node_modules`）→ `typecheck` → **`lint`（oxlint，2026-12 起替代 eslint）** → 定向 vitest →（如需要）web build → desktop build。
    ⚠ 长任务（pytest / build）一律按 `20-pm-and-runtime.md` R15 放后台（`setsid nohup … > log 2>&1 &`）+ 日志轮询，**不要在 Cline 终端前台跑** —— `run_tests.sh:243` 的 `exec` 会把终端 shell 换成测试解释器，其后所有 `run_commands` 丢回执。
 7. **写日志 + 推送**：`DEVELOPMENT_LOG.md` 顶部新增条目，然后 `git push fork main`。
 
@@ -47,11 +47,16 @@ git merge-base --is-ancestor "$tag" HEAD && echo "SYNCED  $tag" || echo "NEW STA
 
 - **全串行**：禁止同时压 pytest + vitest + tsc + build（并发会产生假阳性）。
 - **`typecheck` 不可跳**：上游会成批删除"它自己树里没人引用"的模块（实测删过 `pool-eviction.ts`、`gitlock.ts`、`deep-link-route.ts`、`update-remote.ts`），这类丢失**只有 typecheck/import 能发现**。
-- **`eslint` 不可跳**：自动合并会把两侧的 named import 拼成一份列表而打乱 `perfectionist/sort-named-imports` 要求的顺序 —— `tsc` 与 vitest **都不报**（实测 2026-09-26：`pool-spawn-coordinator.test.ts` 的 import 顺序被合并打乱，typecheck rc=0、vitest 全绿，只有 eslint 报 error）。命令：
+- **`oxlint` 不可跳**（2026-12 起上游用 oxlint + tsrs 全面替换 eslint：`package.json` devDeps 里 eslint/@eslint/js/typescript-eslint/eslint-plugin-react-hooks/globals 全部删除，换成 `oxlint 1.94.0` + `oxlint-tsgolint` + `tsrs`；`justfile` 的 `eslint` recipe 改 `oxlint`，`lefthook.yml` 5 处 `just eslint` → `just oxlint`）。它比 eslint 更严：**diff-scoped ratchet 会因新增 warning 直接 exit 1**，且自动合并打乱 import 顺序时 `tsc`/vitest 都不报。命令：
   ```bash
-  cd apps/desktop && pnpm exec eslint src/ electron/ --quiet   # error 行数为 0 才算过
+  cd apps/desktop && pnpm --filter hermes run lint      # = node ../../scripts/ci/oxlint-check.mjs src/ electron/ e2e/
   ```
-  同理，若本波改动了 `web/` 或 `ui-tui/`，也跑一次对应 workspace 的 lint（根 `npm run --ws check` 含 typecheck+test+lint，较重，按需）。
+  ⚠ **merge commit 里直接跑会假红**：ratchet 默认 base = `HEAD^1`，而我们刚从上游合入数千提交 → 上游原有的 warning 全被算成"我们引入的"（实测 2026-12-04 报 241 new warnings / **0 error**，全部来自上游 `document` 与 `no-floating-promises`）。判定我们自己的代码是否干净，要用 merge 前的上游 tip 作 base：
+  ```bash
+  cd apps/desktop && node ../../scripts/ci/oxlint-check.mjs --base <merge 前的 origin/main tip> src/ electron/ e2e/
+  # 期望：oxlint: 0 error(s), 0 new warning(s) in diff (<base>)
+  ```
+  同理，若本波改动了 `web/` 或 `ui-tui/`，也跑一次对应 workspace 的 lint（`pnpm --filter web run lint`；根 `pnpm run check` 含 typecheck+test+lint，较重，按需）。
 - 冲突标记必须清零：`git grep -c '^<<<<<<< ' | wc -l` → `0`。
 - 判"要不要装/重装 JS 依赖 / 要不要重建 web" **看 `git diff --stat` 与 lockfile 实际差异，不要看版本号** —— 上游主线版本恒为 `0.0.0`（真实身份 = release tag + `install-stamp.json`）。
 - 定向 pytest：跑 `10-fork-private-deltas.md` 的常规集，**再加**本波改动热点目录对应的测试文件（上游新增的测试文件按文件名直接加）。

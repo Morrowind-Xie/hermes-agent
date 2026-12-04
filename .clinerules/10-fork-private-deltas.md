@@ -53,7 +53,7 @@ BASE=<上次上游 tip> REF=<合并前 HEAD> ./venv/bin/python <verify_private.p
 - `tests/hermes_cli/test_gui_command.py` —— 我们的 2 个 `electron_flags` 测试；上游反复重写该文件
 - `agent/auxiliary_client.py`、`apps/desktop/electron/main.ts`、`apps/desktop/src/i18n/*.ts`
 - `tui_gateway/methods_slash.py` —— 我们把 `quick_commands: type=alias` 重放到实时会话（`_quick_alias_target` / `_mirror_model_switch`，且塞进 `_mirror_slash_side_effects` 的 `try` 内）；上游反复改 `_mirror_slash_side_effects` 的 mirror 表与忙时守卫
-- `plugins/platforms/dingtalk/adapter.py` —— 我们 +303/−33（入站媒体 `_localize_media`：CDN URL 落盘、附件/图片大小上限、联系人缓存 `dingtalk_contacts.json`）；上游只做小改（错误脱敏、helper 改名）。**2026-11-13 实测它会真冲突**
+- ~~`plugins/platforms/dingtalk/adapter.py`~~ —— **已退役（2026-12-04 第四十六轮）**：上游 `69330b0988c` 把 DingTalk 移出 core（`plugins/platforms/dingtalk/**`、`hermes_cli/dingtalk_auth.py`、`Platform.DINGTALK`、`hermes_cli/platforms.py` 行、`hermes-dingtalk` toolset 全删），fork 的 +303/−33 入站媒体 delta（`_localize_media`：CDN URL 落盘、附件/图片大小上限、联系人缓存 `dingtalk_contacts.json`）随之退役 —— 保留 adapter 也无法注册（枚举与平台表都没了）。运行时零损失（8 个 home 无 dingtalk 启用）。若将来要回该能力，做法是改官方 Labs 插件 `hermes-labs-plugins#dingtalk`，不是恢复 core 文件
 
 **零文本冲突 ≠ 零复核。** 每个重叠文件都要回答两件事：
 
@@ -75,9 +75,39 @@ git diff 90d6b98fd8 0cd738bcc1 --name-only | xargs grep -nE 'from (gateway|herme
 - `bridge` 的落点与可达性探针（每轮同步后跑一次）：
 
   ```bash
-  ./venv/bin/python -c "from cli import HermesCLI; print(HermesCLI._slash_handler('bridge'), len(HermesCLI._SLASH_DISPATCH))"
-  # 期望：('_handle_bridge_command', True) 44
+  ./scripts/hermes-python -c "from cli import HermesCLI; print(HermesCLI._slash_handler('bridge'), len(HermesCLI._SLASH_DISPATCH))"
+  # 期望：('_handle_bridge_command', True) 40
+  #   命令数随上游增删（2026-12-04: egress/subscription/topup 删，mcp/backup 加；41→40）。
+  #   判定标准只有前半段：bridge 走 `_handle_bridge_command` 的 fallback 解析（不在 _SLASH_DISPATCH 里）。
+  #   ⚠ 不要用 `./venv/bin/python`（3.11，缺 mcp/_cffi_backend，见 `20-pm-and-runtime.md` R13）。
   ```
 
 - 本地新增测试若用 `linux_only`/`macos_only`/`windows_only` 旧 marker，会被 CI 车道**静默忽略**（既不在任何 host 上跑，也不报错）；唯一 host-gating marker 是 `@pytest.mark.platforms(...)`。
 - 不要"顺手"把上游删掉的读源码型测试加回来（上游在批量清洗那类测试，项目 `AGENTS.md` 明令禁止测试读源码）。
+
+## R16 · 平台移出 core 与 left-core 自动迁移（2026-12-04 新增）
+
+**上游从 2026-11-28 起把 5 个平台移出 core**（`880c95e7faf` weixin、`69330b0988c` dingtalk，另有 feishu/qqbot/wecom）：`plugins/platforms/<name>/**`、`Platform.<NAME>`、`hermes_cli/platforms.py` 行、`hermes-<name>` toolset bundle 全删，改为 catalog 插件（`plugin-catalog/<name>.yaml` → `NousResearch/hermes-official-plugins`（weixin/wecom/feishu/qqbot）或 `hermes-labs-plugins`（dingtalk））。
+
+**同步后核心风险**：core 没有 adapter 了，若插件没装上 → 该平台静默断（journal 只报一句 `'weixin' is not a valid Platform`，路由条目被跳过）。
+
+**自动迁移机制**（`hermes_cli/left_core_migration/`）：
+
+| 环节 | 事实 |
+|---|---|
+| 触发 | `recover_at_startup()`，gateway/agent 启动时跑，**每进程每 home 一次**（`settings_fingerprint` 变了才重试，最多 3 轮） |
+| 判据 | `feature_in_use(home)`：`platforms.<x>.enabled` + token/account，或 `.env` 的 `WEIXIN_TOKEN`+`WEIXIN_ACCOUNT_ID` / `DINGTALK_CLIENT_ID`+`SECRET` |
+| consent | 非交互进程（gateway/桌面后端）= `security.allow_lazy_installs`（本机 8 个 home 均为 `true` → 自动装，不问） |
+| **不要指望 `default`** | `plugin-catalog/weixin.yaml` 是 `default: ">=0.24.0"`，在 v0.23.x 上**不生效**（`default` 判据同 `requires_hermes`，`running_hermes_version()` 取 `version_info.base_version`）→ 实际走的是 left-core 迁移路径 |
+| 耗时 | clone 官方仓库 + 用 PM worker 装插件 Python 依赖（dingtalk 要 `dingtalk-stream`/`alibabacloud-dingtalk`/`qrcode`/`websockets`），**首次可达数分钟**；`~/.hermes/cache/left-core.installing-<name>` 是进行中标记 |
+| 记录 | `~/.hermes/plugins/.install-metadata.json`（catalog pin/repo/tier）+ `~/.hermes/cache/default-plugins.settled`（`defaults: []` = default 集合为空，符合 v0.23.x） |
+
+**同步后的验证清单**（缺一不可）：
+
+```bash
+ls ~/.hermes/plugins/                                  # 期望出现 weixin（+ 各 profile 实际用到的平台）
+cat ~/.hermes/plugins/.install-metadata.json           # 期望有 "weixin": {catalog: {repo: hermes-official-plugins, ...}}
+journalctl --user -u hermes-gateway --since '10 min ago' | grep -c "is not a valid Platform"   # 迁移完成后应为 0
+```
+
+失败/没装时手工补：`hermes plugins install <name>`（`_install_command()` 的同一命令）。**然后实际收发一条消息验证**（`'<name>' is not a valid Platform` 消失 ≠ 登录态还在）。

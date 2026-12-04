@@ -3,6 +3,110 @@
 > **时间线索**：最新的记录在最顶端，按时间倒序排列。
 
 ---
+## 2026-12-04（第四十六轮）: 同步上游 4434 提交（v0.23.5/v0.23.6）+ 5 个平台移出 core
+
+### 背景（数字）
+
+- **新的稳定 tag**：`v0.23.6`（2026-12-01 20:20 −08，`a6d60eda2aa`），未并入 HEAD。本轮跨越 **2 个**稳定 tag（`v0.23.5`、`v0.23.6`；`v0.23.4` 及更早是祖先）。
+- 上游 tip：`aadbd976e18`（2026-12-04 04:26 −08）；上次同步点 `242315ce571`（2026-11-20 18:57）。
+- `git rev-list --left-right --count HEAD...origin/main` = **164 / 4434**（behind 4434，是上轮 1915 的 2.3 倍）。
+- 差异规模：**7615 files changed, +453683 / −194570**；状态 4899 M、1852 A、**419 D**、约 430 R。
+- 热点目录：`apps/desktop` **1977**、`tests/gateway` 652、`tests/tools` 498、`tests/hermes_cli` 464、`tests/agent` 415、`website/docs` 130、`tests/tui_gateway` 103、`ui-tui/src` 77、`plugins/platforms` 76。
+
+### 流程
+
+1. **预检**：`dirty=0`、`main == fork/main == df03bf74a10`；gateway PID **401** / webui active/running，NRestarts=0；8 个 profile。
+2. **回滚包**（R12）：`/tmp/rb/20261204-204501`（8 profile 的 `.env`+`config.yaml`、默认两份、`gateway_state.json`、unit×2、`HEAD.txt`、`state.txt`）。
+3. **停服务**：`systemctl --user stop hermes-gateway hermes-webui` → 两者 `inactive/dead`（避免合并中途代码树半新半旧被子进程撞上）。
+4. **冲突预演**：`git merge-tree --write-tree --name-only main origin/main` → **6 个冲突文件**，与实跑**逐字一致**。
+5. **合并**：`git merge origin/main --no-edit --no-verify` → merge commit **`c5db8f14767`**；冲突标记清零。
+6. **R5 逐行存活校验**（`/tmp/sync46/verify_private.py`）：`ORIGIN_TIP=aadbd976e18` `REF=df03bf74a10` `BASE=242315ce571` → **checked_total=2670 / missing_total=0 / problems=0**。
+7. **R6 语义复核**：见下节。
+8. **验证链（全串行、后台）**：`/tmp/sync46/verify_all.sh`（日志 `/tmp/sync46/verify_all.log`），8 步 **2 分 59 秒**；lint 另用 `--base aadbd976e18` 复跑一次。
+
+### 冲突与取舍（6 个）
+
+| 文件 | 类型 | 处理 |
+|---|---|---|
+| `plugins/platforms/dingtalk/adapter.py`（+285 行私有） | modify/delete | **跟随上游删除** |
+| `plugins/platforms/dingtalk/inbound.py` | modify/delete | 同上 |
+| `tests/gateway/test_dingtalk.py` | modify/delete | 同上 |
+| `locales/en.yaml` | content | 删掉私有 `platform.dingtalk.{emotion,inbound_media_failed}`（随平台退役） |
+| `locales/zh.yaml` | content | 同上（中文文案） |
+| `tui_gateway/methods_slash.py` | content | **保住 /kimi /ds 别名重放**，只采纳上游的 `/model --runtime` 早退 |
+
+**dingtalk 退役的依据**：上游 `69330b0988c refactor: move DingTalk out of core into the dingtalk Hermes Labs plugin` 删了 `plugins/platforms/dingtalk/**`、`hermes_cli/dingtalk_auth.py`、`Platform.DINGTALK`、`hermes_cli/platforms.py` 的 dingtalk 行、`hermes-dingtalk` toolset bundle。合并后 grep 确认 `Platform.DINGTALK|WEIXIN|WECOM` 全仓 0 命中、`toolsets.py`/`platforms.py`/`config.py` 无残留 —— 保留 adapter 也无法注册。fork 的 +303/−33 入站媒体 delta（`_localize_media`、CDN URL 落盘、附件大小上限、`dingtalk_contacts.json` 缓存）随之退役，**用户 2026-12-04 确认不重建**（本机 8 个 home 无 dingtalk 启用，运行时零损失）。
+
+**`methods_slash.py` 的陷阱**：上游把「忙时守卫 + `_SLASH_MIRRORS` 查找」提到 `try` **之前**（为新增的 `/model --runtime` 早退，上游 +8/−5）。原样接受会让 **alias 名字提前 `return ""`** —— `/kimi`、`/ds` 不在 `_SLASH_MIRRORS` 里，别名重放会静默失效。解法：保留「alias 解析 → 忙时守卫 → mirror 查找」的既有顺序，把上游的 `runtime_flag_args` 早退挪到 **alias 解析之后、`try` 内**（`tui_gateway/methods_slash.py:592-594`）。
+
+### R5/R6 结论（7 行 missing 全部有据）
+
+| 文件 | missing | 结论 |
+|---|---|---|
+| `locales/{en,zh}.yaml` | 各 1 | dingtalk 私有文案，随平台退役 |
+| `gateway/run.py` | 3 | **上游等价实现**：私有 `77643b4805b` 用的 `tools.mcp_tool_common._core` 已被重组成 `tools/mcp/{models,runtime}`，并提供 `discovery_pass_lease_seconds()` —— 公式与私有 3 行**逐字相同**（`_MCP_DISCOVERY_PASS_MAX_SEC + RETRIES * RETRY_DELAY_S`），仍在每个 profile 前续期 + 逐 profile 记日志（`gateway/run.py:1742-1753`） |
+| `hermes_cli/cli_chat_turn_mixin.py` | 2 | 上游自己的 OSC 7501 代码（上轮 merge 带入），本轮被上游拆成 77/95/134 三处；**非私有 bridge 行**（bridge 块 132/134 行完好） |
+
+R6 其余文件全部 `ok`：`gateway/run_turn.py`（`message_text` 260 赋值 → `bridge_user_msg` 322 使用）、`hermes_cli/cli_bridge_mixin.py` 251 行、`main_desktop.py` 91 行（`HERMES_DESKTOP_HERMES` setdefault 仍在 1694）、`tests/hermes_cli/test_gui_command.py` 128 行、`apps/desktop/electron/main.ts` 118 行、`bootstrap-platform.ts(+test)` 164/149 行、`agent/auxiliary_client.py` 38 行、`plugins/web/kimi/*` 214+5+9 行、`scripts/patch-assistant-ui-render-loop.mjs` 94 行、`tests/fixtures/provider_wire_snapshot.json` 26 行、`package.json` 1 行（postinstall 的 render-loop 挂载行**保住了**）。
+
+### 验证结果（全串行，可复算）
+
+| 步骤 | 结果 |
+|---|---|
+| pytest（8 文件：私有 3 + left-core 迁移 3 + config/slash 2） | **352 passed / 0 failed / 20 skipped**（跳过项为 macos/windows lane），28.2s |
+| `uv lock --check` | RC=0（Resolved 338 packages） |
+| `pnpm install --frozen-lockfile`（清树） | RC=0，supply-chain 1225 entries，**11.8s**，`.pnpm` = **1107**，`electron` 链接完好，postinstall `✓ assistant-ui render-loop patch: applied` |
+| desktop `typecheck` | RC=0 |
+| desktop `lint`（oxlint，默认 base=`HEAD^1`） | **RC=1 假红**：`0 error(s), 241 new warning(s) in diff (HEAD^1..HEAD)` —— 全是 merge 进来的上游代码 |
+| desktop `lint`（`--base aadbd976e18`，正确视角） | **RC=0**：`0 error(s), 0 new warning(s) in diff` ✅ |
+| desktop vitest（`electron/bootstrap-platform.test.ts`） | **20 passed** |
+| web build | RC=0，2308 modules，6.44s |
+| desktop build | RC=0（`[hud-modifier] unavailable: native build needs a C compiler, libx11-dev and libxi-dev; desktop packaging continues` —— 上游自己的优雅降级，本机缺 `libx11-dev`/`pkg-config`，不阻塞打包） |
+
+### 工具链变化（本波）
+
+- **eslint → oxlint/tsrs**：devDeps 删 `eslint`/`@eslint/js`/`typescript-eslint`/`eslint-plugin-react-hooks`/`globals`，加 `oxlint 1.94.0` + `oxlint-tsgolint 7.0.2007` + `tsrs 7.1.0-beta.tsrs2`；`justfile` 的 `eslint` recipe → `oxlint`，`lefthook.yml` 5 处 `just eslint` → `just oxlint`；web/desktop 的 `typecheck` 改走 `scripts/build/run-tsrs.mjs`，`lint` 改走 `scripts/ci/oxlint-check.mjs`。**已同步更新 `.clinerules`（R2/R3/R14/R15 共 4 处命令）**。
+- `pyproject.toml`：新增 base deps `aiohttp==3.14.5`、`qrcode==7.4.2`（weixin/qqbot 插件需要）；删 `google-meet`、`wecom` extra；`matrix-e2ee` 拆出独立 extra；`approval/` 成新顶层包（原 `tools/approval_context.py`）；`bot_desktop/` → `bots/desktop/`。
+- pnpm/node pin **未变**（12.15.0 / 26.12.1）。
+- PM 依赖环境：`scripts/run_tests.sh` 触发的 PM 引导已按新 `uv.lock` 重建；`.hermes/bin/hermes --version` → `Python: 3.14.9 / OpenAI SDK 2.54.0 / Up to date`，**无需手工 `hermes pm install`**。
+
+### 运行时：5 个平台移出 core 与 left-core 迁移（本波最大运行时风险）
+
+上游把 **dingtalk / feishu / qqbot / wecom / weixin** 全部移出 core（改 catalog 插件，来源 `hermes-official-plugins` / `hermes-labs-plugins`），并删除 `Platform.WEIXIN`/`Platform.DINGTALK` 等枚举。本机 default home 的 **`platforms.weixin.enabled: True`**（`.env` 有 `WEIXIN_TOKEN`+`WEIXIN_ACCOUNT_ID`，`weixin/accounts/` 有登录态）→ 迁移必须成功，否则微信通道静默断。
+
+实测迁移过程（21:01 重启 gateway 起）：
+
+1. `~/.hermes/cache/default-plugins.settled` = `{"defaults": []}` —— `plugin-catalog/weixin.yaml` 的 `default: ">=0.24.0"` 在 v0.23.6 上不生效（判据同 `requires_hermes`，取 `version_info.base_version`），**不走 default 路径**。
+2. 走的是 `hermes_cli/left_core_migration/recover_at_startup()`：判据 `feature_in_use(home)` + `security.allow_lazy_installs`（8 个 home 全 `true`，gateway 非交互 → 自动装不问）。
+3. 21:02:10 journal 报 `Skipping invalid routing entry 'agent:main:weixin:dm:…': 'weixin' is not a valid Platform`，同时 13 条 dingtalk/feishu/qqbot 历史路由同样失效。
+4. 21:02:15 `~/.hermes/plugins/dingtalk/` 落盘（来自 `hermes-labs-plugins`，pin `7d46f6da`，写入 `.install-metadata.json`）；21:02:21 起 PM worker 装它的 Python 依赖（`dingtalk-stream==0.24.3`、`alibabacloud-dingtalk`、`qrcode`、`websockets<16`）—— **迁移是串行的，weixin 排在 dingtalk 之后**。
+5. 21:06:11 实测 PM worker 的 `uv lock` 子进程已跑 **3 分 58 秒**（CPU 仅 3 秒，在等网络），锁 `left-core.installing-dingtalk` 一直不放 → **weixin 排不到**。判定 dingtalk 非必需（本机无 profile 启用，仅有历史路由）→ `kill` worker + `uv lock`，删锁。
+6. 杀锁后迁移**立即推进**：21:06:41 `✓ Weixin moved out of core — installed the 'weixin' plugin from the catalog`、21:07:02 `✓ QQ Bot …`（两者依赖 aiohttp/cryptography 已在 core base deps，秒装）。再检 journal 才看清 dingtalk 失败真因：**`Could not resolve host: github.com`** —— 它要 `psutil @ git+https://github.com/…`，本机 DNS 解析不了 github（与本轮同步无关，任何带 git 依赖的插件都装不上）。
+7. 重启 gateway（graceful restart 卡在 `restart_requested: True` + `waiting for idle` 1905s，改用 `systemctl --user restart` → 上一进程被 SIGKILL，`lifecycle_ledger` 记一条 `exited UNCLEANLY`，属预期）→ `gateway.log` **`21:12:28 ✓ weixin connected`**、`✓ api_server`、`✓ webhook`、`✓ qqbot`。**微信通道恢复**。
+
+**注意 `gateway_state.json` 的 `gateway_state` 字段会滞后写成 `stopped`（旧进程残留），判活看 `systemctl` + `gateway.log` 的 `✓ <platform> connected`。**
+
+**机制已写进 `.clinerules/10-fork-private-deltas.md` R16**（判据 / consent / 耗时 / 验证清单 / 补救命令 `hermes plugins install <name>`）。
+
+### 下次同步的注意点
+
+1. **lint 已换 oxlint**：验证链里是 `pnpm --filter hermes run lint`，且 merge commit 里必须加 `--base <merge 前的 origin/main tip>` 才不假红。已写进 R3。
+2. **merge 会静默删除上游移出 core 的整个目录**（modify/delete 只在本地改过时才冲突）：本轮 dingtalk 冲突了（我们有 delta），但 **wecom/feishu/qqbot/weixin 是干净删除、零冲突** —— 若没查 `git diff --name-status | grep '^D\s*plugins/platforms/'` 就会漏掉微信。**每轮必须显式检查被删平台目录**。
+3. R5 脚本要用 `git diff BASE..REF`（最终态），**不要用 `git log -p`** —— 8 个私有提交反复改同一段时，累积的中间版本会误报（本轮第一次跑出 92985 行 / 1038 missing 的假阳性）。
+4. `.clinerules` R7 探针改用 `./scripts/hermes-python`（`./venv/bin/python` 是 3.11，见 R13）；期望值 44 → **40**。
+5. 桌面 native 编译需 `libx11-dev`+`libxi-dev`+`pkg-config`；本机缺，上游优雅降级、不阻塞。
+
+### 待办
+
+- ~~等 left-core 迁移装完 weixin 并验证~~ → **已完成**：`✓ weixin connected`（2026-12-04 21:12:28）+ `qqbot` 也一并迁回。
+- **dingtalk / feishu 仍未装**：本机 DNS 解析不了 `github.com`，其 git 依赖（`psutil`）拉不下来；本机无 profile 启用这两者，只是 `session_rules` 里留着历史路由 → 每次启动刷 10 条 `is not a valid Platform` 警告。要清就删各 home `session_rules` 里的这些 `route_entries`（本轮未动用户状态文件）；要用就得先修 DNS。
+- 微信 cron 投递（`platform 'weixin' not configured/enabled`）复验：weixin 现已在服务，下次 cron 触发时确认。
+- push 到 `fork main`。
+
+
+
+
+
 ## 2026-11-27（第四十五轮）: 同步上游 1915 提交（1 处真冲突）+ 修好一条静默失效的脱敏导入
 
 ### 背景（数字）
