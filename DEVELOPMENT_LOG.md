@@ -88,6 +88,48 @@ R6 其余文件全部 `ok`：`gateway/run_turn.py`（`message_text` 260 赋值 �
 
 **机制已写进 `.clinerules/10-fork-private-deltas.md` R16**（判据 / consent / 耗时 / 验证清单 / 补救命令 `hermes plugins install <name>`）。
 
+### 事后追加（2026-12-05 上午）：cron 投递中断 14 小时，根因是插件版丢了 OpenAPI 主动发送
+
+隔夜复查发现**昨天"运行时零损失"的判断是错的**：`platforms.dingtalk.enabled` 确实没开，但 `~/.hermes/cron/jobs.json` 里 **11 个 job 全是 `deliver=dingtalk:MW`** —— 钉钉是用户实际的 cron 投递通道。
+
+时间线（`~/.hermes/cron/executions.db` + `deliveries.db` + `gateway.log`）：
+
+| 时刻 | 事件 |
+|---|---|
+| 12-04 21:02 | left-core 迁移装好 dingtalk 插件文件，但 `plugins.enabled` 未含它 → 平台未注册 |
+| 12-05 07:27:10 / 07:27:14 | 两个 cron job（`766aa2070e90` 意图揣摩、`74e39dc63d76` 每日新闻）**failed**：`Unknown or unregistered plugin platform: dingtalk … installed but off` |
+| 07:28:02/03 | 插件被加载并 `✓ dingtalk connected`（`plugins.enabled` 现含 `dingtalk`/`qqbot`/`weixin`） |
+| 07:32 / 07:36 / 08:31 / 09:30 | job 执行 `completed`，但**投递全部 failed**：`live adapter send failed: No valid session_webhook available. Reply must follow an incoming message.` |
+
+**根因（两层）**：① 插件装了但没进 `plugins.enabled`，平台未注册；② 更隐蔽的一层 —— catalog 插件版的 `adapter.send()` 在没有 `session_webhook` 时**直接返回失败**，而 `session_webhook` 只在收到入站消息后才有，cron 主动投递永远拿不到它。对比旧 core adapter（`df03bf74a10`）：
+
+```python
+if not session_webhook:
+    logger.info("... — sending via robot OpenAPI")          # 旧：走机器人 OpenAPI 主动发送
+    return await self._send_file_message(chat_id, "sampleMarkdown", {...})
+if not session_webhook:
+    return SendResult(success=False, error="No valid session_webhook …")   # 新插件：直接失败
+```
+
+这条路正是 fork 私有提交 `b03fc4483f5 feat(dingtalk): persist contact cache + OpenAPI fallback for standalone/cron sends`（`git log -S'sending via robot OpenAPI'` 定位），**随 core 文件被上游一并删除** —— 即"平台移出 core"对本站真实的代价，比我 12-04 的判断严重。
+
+**修复**：新增 fork 资产 `scripts/patch-dingtalk-openapi-fallback.py`（幂等，标记 `hermes-dingtalk-openapi-fallback`，备份 `adapter.py.pre-openapi-fallback`），把 `<home>/plugins/dingtalk/adapter.py` 的早退块替换为 `_send_via_robot_openapi()`：
+
+- 群会话 → `POST /v1.0/robot/groupMessages/send`（`openConversationId = chat_id`）
+- DM → `POST /v1.0/robot/oToMessages/batchSend`（`userIds=[staff_id]`）
+- 会话类型与 `staff_id` 取自 fork 的 contact cache `<home>/state/dingtalk_contacts.json`（7 个 profile + default home 都有，`cidPwT0Mde…` 实测 `is_group=false`）；有 `_message_contexts` 时优先用它
+- ⚠ 插件升级会覆盖 `adapter.py` → **升级后必须重跑脚本**
+
+**验证**（11:00，gateway 重启加载新代码后 `cron run bc45a8b93f10`）：
+
+```
+11:00:11 [Dingtalk] No session_webhook for chat_id=cidPwT0Mde… — sending via robot OpenAPI
+11:00:12 [Dingtalk] OpenAPI sampleMarkdown sent (dm)
+deliveries.db: 2026-12-05T11:00:11  delivered
+```
+
+模块名 `hermes_plugins.dingtalk.adapter`（插件版）确认走的是补丁后的代码，`(dm)` 确认 contact cache 生效。**中断窗口 = 12-04 21:02 → 12-05 11:00，期间 5 次 cron 投递丢失**（12-04 22:27、12-05 07:32/07:36/08:31/09:30）。
+
 ### 下次同步的注意点
 
 1. **lint 已换 oxlint**：验证链里是 `pnpm --filter hermes run lint`，且 merge commit 里必须加 `--base <merge 前的 origin/main tip>` 才不假红。已写进 R3。
@@ -98,10 +140,11 @@ R6 其余文件全部 `ok`：`gateway/run_turn.py`（`message_text` 260 赋值 �
 
 ### 待办
 
-- ~~等 left-core 迁移装完 weixin 并验证~~ → **已完成**：`✓ weixin connected`（2026-12-04 21:12:28）+ `qqbot` 也一并迁回。
-- **dingtalk / feishu 仍未装**：本机 DNS 解析不了 `github.com`，其 git 依赖（`psutil`）拉不下来；本机无 profile 启用这两者，只是 `session_rules` 里留着历史路由 → 每次启动刷 10 条 `is not a valid Platform` 警告。要清就删各 home `session_rules` 里的这些 `route_entries`（本轮未动用户状态文件）；要用就得先修 DNS。
-- 微信 cron 投递（`platform 'weixin' not configured/enabled`）复验：weixin 现已在服务，下次 cron 触发时确认。
-- push 到 `fork main`。
+- ~~等 left-core 迁移装完 weixin 并验证~~ → **已完成**：`✓ weixin connected`（12-04 21:12:28）+ `qqbot` 一并迁回。
+- ~~dingtalk 投递中断~~ → **已修复并验证**（12-05 11:00:11 `delivered`）。但要记住：**插件升级会覆盖 `adapter.py`，升级后必须重跑 `scripts/patch-dingtalk-openapi-fallback.py`**（已写进 R4）。
+- **feishu 仍未装**：本机 DNS 解析不了 `github.com`（其 git 依赖 `psutil` 拉不下来），`session_rules` 里只剩它 2 条历史路由刷 `is not a valid Platform`；要清就删对应 `route_entries`，要用先修 DNS。
+- 微信 cron 投递：weixin 已在服务，但**默认 home 的 11 个 job 全部投 dingtalk**，没有 weixin 投递目标需要复验。
+- 未做：`dingtalk_contacts.json` 的**写入**仍由旧逻辑产生（插件版不写），新会话的 DM 主动投递在 gateway 重启后可能落到群分支；如需彻底修，应在插件 `handle_message` 里补 `_save_contact`（当前 cron 目标已在缓存里，故未动手）。
 
 
 
