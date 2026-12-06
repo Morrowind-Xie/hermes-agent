@@ -3,6 +3,80 @@
 > **时间线索**：最新的记录在最顶端，按时间倒序排列。
 
 ---
+## 2026-12-06（第四十七轮）: 钉钉三条提醒收口 + 7 个 profile 的 OpenAPI 补丁 + home channel + 网关重启
+
+### 背景（数字）
+
+用户用钉钉时收到 3 条提示（对话正常）：
+
+1. `📬 No home channel is set for Dingtalk`
+2. `⚠ ...'dingtalk' plugin could not be installed automatically: GnuTLS recv error (-110) ...`
+3. `✓ DingTalk moved out of core — installed the 'dingtalk' plugin from the catalog`
+
+诊断：②③ 是同一次 left-core 迁移的「失败瞬间 → 重试成功」。`~/.hermes/cache/left-core-notices.jsonl` 另有 2 条更早失败（`pm: worker exited without a result`、`psutil.git: Could not resolve host: github.com`），均为网络抖动；插件最终在位（pin `7d46f6d`，labs/community tier）。① 属实：`DINGTALK_HOME_CHANNEL` 与 `platforms.dingtalk.home_channel` 此前都不存在。
+
+**顺带查出的真问题**：7 个 profile 的 `plugins/dingtalk/adapter.py` 是 catalog 于 12-05 10:59 装的**独立副本**（inode 各不同、hardlink=1），`hermes-dingtalk-openapi-fallback` 标记 **0**；只有全局 `~/.hermes/plugins/dingtalk/adapter.py` 有（12-05 10:47 打的，marker=2）。
+
+### 流程
+
+1. **补丁补齐（R4）**：`scripts/patch-dingtalk-openapi-fallback.py --home ~/.hermes/profiles/<p>` × 7（coding/exam/fitness/invest/music/topic1/work）→ 全部 `applied (backup: adapter.py.pre-openapi-fallback)`；重跑 → 全部 `already applied`（幂等）。
+2. **home channel**（等价 `/sethome`，走 `hermes_cli.config.{load_config,save_config,save_env_value}`）：`platforms.dingtalk.home_channel = {platform: dingtalk, chat_id: cidPwT0Mde7303AS8TzaFSgWxlSZOSADltzVLEpiRonppE=, name: MW}` + `.env` 的 `DINGTALK_HOME_CHANNEL`。选它的依据：`state/dingtalk_contacts.json` 里该 cid 的 `is_group: false`、`staff_id: 2007694155-90533195`，与默认 home 的 11 个 `deliver=dingtalk:MW` job 完全一致。
+3. **回滚包（R12）**：`/tmp/rb/20261206-124737`（8 个 profile 的 `.env`+`config.yaml`、默认两份、`gateway_state.json`、unit、`state.txt`、`dropin-list.txt`）。
+4. **重启**：`timeout 90 systemctl --user restart hermes-gateway` → RC=0，旧 PID 1279889 → 新 **2388155**，NRestarts=0。多 profile 串行启动 **7 分 8 秒**（12:49:21 → 12:56:29，每 profile 约 40–55s）。
+
+### 验证结果
+
+| 项 | 结果 |
+|---|---|
+| 补丁存活 | 8 个 `adapter.py`：文本 marker=2 + **媒体 marker=5**、`_send_via_robot_openapi`×1、`_upload_media_v2`×3、AST 全过；pyc 已清，重启后重编译 |
+| 网关 | 第一次重启 `MainPID=2388155`（12:56 running，8 个钉钉全 connected）；媒体补丁后二次重启 `MainPID=2419017`，`NRestarts=0`；feishu disconnected（插件未装，既有问题） |
+| home channel | `hermes config get platforms.dingtalk.home_channel` 回读正确；`gateway.log` 的 `no home channel` 计数 **0** |
+| 实证 | `gateway.log` **12:48:29 / 12:56:21** 两条 `[Dingtalk] OpenAPI sampleMarkdown sent (dm)` —— 重启通知本身没有 session webhook，走补丁的 OpenAPI DM 送达（新进程那条即证明「补丁 + home」已生效） |
+| 投递表 | 12-06 08:34/09:30/12:00 全 `delivered`；唯一 failed 是 12-05 21:06:32 的 docx —— 该路径本轮已修复并实网验证（见下） |
+
+### docx 媒体投递：回归已修复并实测（用户指出"以前是可以的"）
+
+`deliveries.db` 2026-12-05T21:06:32 的失败：`media send failed for …2026-12-05-新闻.docx: DingTalk session webhook replies do not support local file attachments…`
+
+**这是回归，不是设计限制**：`git log --all -S '_upload_media'` 定位到 fork 提交 **`7869a37b9b9`**（2026-10-01 第十八轮 `feat(dingtalk): local image and file uploads via media/upload + robot OpenAPI`）曾实现 `_upload_media` / `_send_file_message`；2026-12-04 第四十六轮上游把 DingTalk 移出 core，该文件连同实现一起删除，catalog 插件版回到硬失败。第十八轮日志当时标注"静态通过、实网未验证"，所以这次补回必须实测。
+
+**修复**（`scripts/patch-dingtalk-openapi-fallback.py` 新增第二段，标记 `hermes-dingtalk-media-upload`，与文本段各自幂等；8 个 home 全部 applied）：
+
+- `send_document` → `media/upload(type=file)` → `msgKey=sampleFile`（`mediaId`/`fileName`/`fileType`，11 个后缀映射、未知降级 `file`、上限 20 MiB）
+- `send_image_file` → `media/upload(type=image)` → `sampleImageMsg`（`photoURL`，上限 10 MiB）
+- 群/DM 判定复用 contact cache（钉钉 DM 的 openConversationId 也以 `cid` 开头，不能用前缀猜）
+
+**端点选择（实测）**：`POST /v1.0/robot/messageFiles/upload` → **HTTP 404 `InvalidAction.NotFound`**；改用旧版 `oapi.dingtalk.com/media/upload?access_token=…&type=…`（与 `_get_access_token()` 的 gettoken token 同代）→ `{"errcode":0,"media_id":"@lAjPM3…","type":"file"}`。
+
+**端到端实测（2026-12-06，真实钉钉）**：上传 `errcode=0` → `POST /v1.0/robot/oToMessages/batchSend`（`msgKey=sampleFile`，`userIds=[2007694155-90533195]`）→ **HTTP 200**、`invalidStaffIdList: []`、返回 `processQueryKey`，用户钉钉实收 `hermes-probe.txt`。
+
+**待复核**：图片路径也已实网验证 —— `media/upload(type=image)` → `sampleImageMsg` + `photoURL` → `HTTP 200`、`invalidStaffIdList: []`，用户实收 64×64 测试图（`photoURL` 键名正确）；仅媒体上限 20 MiB / 10 MiB 未压测。
+
+### feishu 死路由清理（用户要求）
+
+`gateway_routing` 主库 2 行 + legacy mirror `sessions.json` 2 键，键为 `agent:main:feishu:dm:oc_33d1…` / `agent:work:feishu:dm:oc_5d92…`。
+
+**坑**：`session_persistence.py::_keep_unparsed_route` 会把"平台未注册"的行 hold 住并在下次 `_save()` 写回 —— 所以必须**停机**删，运行中删会在下一次整库重写时复活。流程：`stop`（约 25s 到 inactive）→ `sqlite3 .backup` + `cp` mirror 到 `/tmp/rb/feishu-routes-*` → `delete from gateway_routing where session_key like '%:feishu:%'`（7093→7091）→ 同键从 `sessions.json` 移除（2634→2632）→ `start`。
+
+验证：重启后 `journalctl --since '2 min ago' | grep -c "is not a valid Platform"` = **0**。
+
+### 下次注意点
+
+- **改 `config.yaml` 会改 `settings_fingerprint`** → 下个 gateway 进程重跑 left-core 迁移检查（访问 github；网络差时会重现「⚠ could not be installed」），不代表插件坏了。
+- **catalog 插件升级/重装会覆盖 `adapter.py`** → 7 个 profile 也要重跑补丁；判据是每份**两个** marker（`hermes-dingtalk-openapi-fallback`=2 + `hermes-dingtalk-media-upload`=5），不能只看全局那份。补丁脚本幂等，重装后直接跑即可。
+- 网关启动慢属正常：8 profile 串行约 7 分钟，其间 `gateway_state=starting`、`feishu disconnected` 都不是故障；判活用 `gateway_state.json` + `gateway.log`，不用 `gateway list`（R9）。
+- `is not a valid Platform` 的 2 条是 **feishu** 历史路由（`agent:main:feishu:dm:…`、`agent:work:feishu:dm:…`），feishu 插件未装 → 与本轮无关。
+
+### 待办
+
+- [x] docx / 本地文件投递：已补回并实网验证（旧版 `media/upload` + `sampleFile`；上传 `errcode=0`、发送 HTTP 200、用户实收 `hermes-probe.txt`）。
+- [x] 图片发送：已实网验证（`sampleImageMsg` + `photoURL`，HTTP 200，用户实收测试图）。仅 10/20 MiB 上限未压测。
+- [x] feishu 两条死路由：已从 `gateway_routing` + `sessions.json` 删除，重启后警告计数 0（回滚包 `/tmp/rb/feishu-routes-*`）。
+- [ ] `~/.hermes/cache/left-core-dingtalk.failed`（12-04 21:11）保留作审计痕迹，不清理。
+
+---
+
+
 ## 2026-12-04（第四十六轮）: 同步上游 4434 提交（v0.23.5/v0.23.6）+ 5 个平台移出 core
 
 ### 背景（数字）
