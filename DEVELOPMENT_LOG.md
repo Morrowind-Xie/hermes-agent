@@ -88,6 +88,7 @@
 - dingtalk `adapter.py` 的 `hermes-dingtalk-openapi-fallback` marker=**2**（本波插件**未升级**，补丁未被覆盖），备份 `adapter.py.pre-openapi-fallback` 在 ✓
 - cron：默认 home **11** 个 job 全 `deliver=dingtalk:MW`；`deliveries.db` 最近 5 条全 `delivered`（最新 `2026-12-11T09:31:07`）✓
 - 上游 `plugins/platforms/` 仍**不含** weixin/dingtalk/feishu/qqbot/wecom（与第四十六轮一致，本波无新增 left-core 迁移）；上游 `plugins/web/` 也**无 `kimi`**，我们的 Kimi provider 无需改名 `kimi-cn` ✓
+- **gateway 已随机器重启**（`MainPID=436`，`NRestarts=0`，8 个 profile running）→ 现在跑的就是合并后的代码；R16 验证清单实测 `journalctl --user -u hermes-gateway --since '15 min ago' | grep -c "is not a valid Platform"` = **0** ✓（`hermes-webui` 亦 active，`MainPID=437`）
 
 ### 下次同步的注意点
 
@@ -97,10 +98,29 @@
 - **oxlint 的 `--base` 必须用合并前的上游 tip**（本轮 `65b0bad8c3c`），否则 merge commit 会把上游原有 warning 算成我们引入的。
 - **`mac-sign.test.mjs` 在 WSL2 上必然失败**（内核串非法 semver），不要当成回归；同理 STEP 6B 的超时项在整链高负载下会假红，定向复跑即可判定。
 
+### 推送与 pre-push guards
+
+`git push fork main` 被 pre-push 钩子拦下：`scripts/check --only <guards> --base <fork/main>` 对 **4864** 个提交的 diff 跑，300 秒超时（`subprocess.TimeoutExpired`）。改用 `--base 65b0bad8c3c`（merge 前的上游 tip，diff 只含私有 delta）重跑，23 秒完成 → **FAILED: footguns(5) / install-root(1) / health(44 blocking, 5 advisory)**。
+
+**这些全部是私有 delta 的既存债，不是本轮合并引入的**（逐项验证过）：
+
+| 文件 | 合并前 `6999ed656d5` | 合并后 | 上游 `65b0bad8c3c` |
+|---|---|---|---|
+| `agent/auxiliary_client.py` | 8164 | **8156**（−8） | 8143 |
+| `apps/desktop/electron/main.ts` | 17690 | **17499**（−191） | 17479 |
+| `gateway/run_turn.py` | 2192 | **2171**（−21） | 2096 |
+| `hermes_cli/main_desktop.py` | 2069 | 2069（不变） | 1967 |
+| `tests/hermes_cli/test_gui_command.py` | 2019 | 2019（不变） | 1853 |
+
+FILE_LINES 超限在合并前就存在，且本轮合并让其中 3 个文件**变小**；footguns 的 5 处 `read with encoding='utf-8'` 全部落在私有 delta 文件（`cli_bridge_mixin.py` +278 / `cli_tui_runtime_mixin.py` +35 / `run_turn.py` +76 / `patch-dingtalk-openapi-fallback.py` +300）；install-root 的 `hermes_cli/main_desktop.py` 也是私有段。`tui_gateway/methods_slash.py:561 BLE001 _quick_alias_target` 的 `# health: allow` 白名单**仍在**（R4 要求不可被删）。
+
+因此按 R14（大合并 `--no-verify`，8 步验证链已全绿）推送：`a69596641ad..0b0f0b8d366 main -> main`，核验 `main...fork/main` = **0 / 0**。
+
 ### 待办
 
-- **gateway 未重启**（`MainPID=423` 仍跑合并前代码）—— 微信/钉钉是用户正在用的通道，**不自动重启**（R11）。重启后需跑 R16 验证清单：`journalctl --user -u hermes-gateway … | grep -c "is not a valid Platform"`（应为 0）、left-core 迁移、`deliveries.db` 投递状态。
-- `fork/main` 推送：本轮日志提交后一起 push（合并前 `main` 就已比 `fork/main` 多 1 个第四十七轮提交）。
+- **私有 delta 的 code-health 债**（本轮未处理）：上表 5 个文件的 FILE_LINES 超 cap、`run_turn.py` 的 CC 26 / BLE001×4 / S110×3 / HX007、`cli_bridge_mixin.py` 的 BLE001×9 / S110×3 / NESTING 9 / HX012 / PS-P06×3、`plugins/web/kimi/provider.py` 的 BLE001×4、5 处 `utf-8` footgun、1 处 install-root。合并让 3 个文件变小但仍未回到 cap 内；要清需按各条 `fix:` 行拆包，不适合与同步混做。
+- **R12 回滚包已丢失**：同步过程中机器重启（`up 13 min`），`/tmp/rb/20261211-170350` 与 `/tmp/sync4/` 被清空。安全分支 `backup/pre-sync-20261211-170350` 仍在 git 中；配置级回滚需重新打包。
+
 
 
 ## 2026-12-06（第四十七轮）: 钉钉三条提醒收口 + 7 个 profile 的 OpenAPI 补丁 + home channel + 网关重启
