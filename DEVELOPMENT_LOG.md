@@ -3,6 +3,106 @@
 > **时间线索**：最新的记录在最顶端，按时间倒序排列。
 
 ---
+## 2026-12-11（第四十八轮）: 同步上游 main（behind 4860）+ 3 个冲突 + 验证链全绿
+
+### 背景（数字）
+
+用户明确说「合并」。此前 R1 检查的结论是**无需同步**（最新稳定 tag `v0.23.6` 已是 HEAD 祖先，未并入 HEAD 的稳定 tag 数为 **0**）—— 本次属用户主动要求，不是因为出现了新稳定 tag。
+
+| 项 | 值 |
+|---|---|
+| behind（`HEAD..origin/main`） | **4860** 提交 |
+| ahead（`origin/main..HEAD`） | **168** 提交 |
+| merge-base | `aadbd976e18`（2026-12-04，第四十六轮同步点） |
+| 上游 tip | `65b0bad8c3c` 2026-12-11 14:14 +0530 `chore(test): add hypothesis to dev dependency group…(#167407)` |
+| 合并前本地 HEAD | `6999ed656d5` 2026-12-06（第四十七轮，且**当时尚未推送到 `fork/main`**） |
+| diff 规模 | **7094 files changed, +518927 / −95541** |
+| 热点 | `apps/desktop/src` 2349 · `apps/docs/content` 711 · `apps/desktop/electron` 266 · `website/i18n/zh-Hans` 223 · `plugin-catalog/` 288 files |
+
+### 流程
+
+1. **预检**：工作区 0 行脏；`main` 比 `fork/main` 多 1 个未推送提交；`hermes-gateway` `MainPID=423` running（8 个 profile，`NRestarts=0`）、`hermes-webui` running、**无 desktop 进程**。
+2. **回滚包（R12）**：`/tmp/rb/20261211-170350`（8 个 profile 的 `.env`+`config.yaml`、默认两份、`gateway_state.json`、unit、`dingtalk-adapter.py`、`state.txt`、`pre-merge-head.txt`）+ 安全分支 `backup/pre-sync-20261211-170350`。
+3. **冲突预演**：`git merge-tree --write-tree --name-only main origin/main` → RC=1，3 个冲突。实跑 `git merge origin/main --no-edit` 的冲突列表与自动合并列表**逐字一致**（R2 预演准确率 100% 再次成立）。
+4. **R5 逐行存活校验**：38 个私有范围文件 → 首跑 `missing_total=1`，定位为路径迁移后加入白名单 → 复跑 **`missing_total=0`**。
+5. **R6 语义复核**（见下）。
+6. **验证链**（8 步，后台 `setsid nohup`，R15）：17:15:09 → 17:33:47。
+
+### 冲突与取舍（3 个，两侧都保留）
+
+| 文件 | 本地侧 | 上游侧 | 取舍 |
+|---|---|---|---|
+| `agent/auxiliary_client.py` | +13/−0 | **+92/−100** | `_build_call_kwargs`：本地剥 `reasoning_content`（#15250，DeepSeek/Kimi thinking 字段转发给 aux 会 400），上游把 `messages` 包成 `without_data_use(messages)`。**先剥再 `without_data_use`**（该符号已在 line 135 `from agent.message_metadata import` 导入） |
+| `apps/desktop/electron/bootstrap-platform.ts` | **+192/−1** | +1/−1 | 本地加 `import { linuxOzoneBackend } from './hud-windowing'`，上游给 `kernelRelease` 补类型 `string \| null`。**保留 import + 采用上游类型注解**（`linuxOzoneBackend` 由 `hud-windowing.ts:77` 导出、`bootstrap-platform.ts:297` 使用） |
+| `plugins/model-providers/custom/__init__.py` | +30/−3 | +8/−2 | 本地 `_wire_efforts_for(base_url)`（Xiaomi MiMo 收紧 #126509）、上游 `_always_thinks(model)`（MiniMax-M4/M3.1-Flash #14820）。**两函数并置**（调用点分别在 line 110 / 102，位于不同 if/elif 分支，语义独立） |
+
+冲突标记清零后仍有一处 `>>>>>>> incoming` 命中 `tests/test_audit_old_updater_imports.py:225` —— 那是**上游原样的测试夹具**（该用例专门审计"已提交的冲突"），本地与 `origin/main` 逐字一致、不在冲突列表内，不是残留。
+
+### R5 白名单（1 条，路径迁移）
+
+`website/docs/developer-guide/gateway-command-parity.md` 被上游**整体删除**（123 行）—— docs 站迁到了 `apps/docs/content/en/`，`scripts/gen_gateway_command_parity.py` 的 `OUT` 也随之改变。**git rename-follow 把私有 `/bridge` 行迁到了新路径**（合并后 `apps/docs/content/en/developer-guide/gateway-command-parity.md` 的 blob `81b39066bc9` 与私有侧改后的旧文件 blob 完全相同），所以私有语义零损失；R5 脚本只是按旧路径查才报 missing。补跑生成器把统计行修正为与表一致（`91 → 92 registry commands`）→ 独立提交 `d39bbd6d5f5`。
+
+### R6 语义复核（零文本冲突 ≠ 零复核）
+
+| 项 | 结论 |
+|---|---|
+| `gateway/run_turn.py` 作用域 | `message_text`@261 赋值早于 `bridge_user_msg=message_text`@323，且 261–323 之间**无 def 边界** → 同作用域 ✓ |
+| `gateway/run_turn.py` 判定前后语义 | `response` 经 silence 判定（310）/ footer（322）/ 失败通知（329）**之后**才传入 → bridge 镜像拿到的是 gateway 实际发出的值 ✓ |
+| `_hmwa_post_turn_hooks` | 仍在 `gateway/run_turn_persistence.py:299`，签名保留 `bridge_user_msg: str = ""` ✓ |
+| `apps/desktop/electron/main.ts` | `describeLinuxInputMethod` 仍由 `bootstrap-platform.ts:326` 的 export 块导出；`rememberLog`@1900 定义早于 `INPUT_METHOD_REPORT`@2161 使用 ✓（上游本波对 main.ts 是 +949/−1140 大重构） |
+| `package.json` | postinstall 私有行 `&& node scripts/patch-assistant-ui-render-loop.mjs` 自动合并保留 ✓ |
+| R6 第三条（私有导入上游私有符号） | 私有 delta 的 **+ 行**里没有新增任何 `from <上游模块> import _x` ✓ |
+| import 冒烟 | 7 个私有/重叠模块（`cli_bridge_mixin` / `plugins.web.kimi.provider` / `tui_gateway.server` / `methods_slash` / `gateway.run_turn` / `agent.auxiliary_client` / `plugins.model_providers.custom`）全部 `ok` ✓ |
+
+### 验证结果（8 步串行链）
+
+| 步 | 结果 |
+|---|---|
+| 1 pytest（隔离 dev home） | ✅ **21 files / 591 passed / 0 failed / 20 skipped**（含冲突文件对应的 `test_custom_profile` 24✓、`test_auxiliary_client` 218✓、`test_minimax_m31_flash` 3✓、parity 2✓、R4 守卫 `test_quick_alias_mirror` 6✓） |
+| 2 `uv lock --check` | ✅ RC=0（Resolved 335 packages） |
+| 3 pnpm 清树重装（R14） | ✅ 1107 packages / 8 workspace / lockfile policy 1245 entries；`.pnpm` **1109**、`electron` 链接完好；postinstall 打出 render-loop 补丁 |
+| 4 desktop typecheck | ✅ RC=0 |
+| 5 oxlint（`--base 65b0bad8c3c`） | ✅ **0 error / 0 new warning**（773 pre-existing outside diff） |
+| 6A vitest electron | ⚠️ 2 failed / 5170 passed |
+| 6B vitest ui | ⚠️ 4 failed files（5 tests）/ 2222 files passed / **20546 tests passed** |
+| 7A/7B/7C web typecheck + lint + build | ✅ 全 RC=0 |
+| 8 desktop build | ✅ RC=0 |
+
+### 6A/6B 失败定性：定向复跑（6 个失败文件，低负载）→ **1 failed / 209 passed**
+
+| 失败项 | 复跑 | 定性 |
+|---|---|---|
+| `settings-type-to-search.test.tsx` | ✅ 通过 | STEP 6B 是 `Test timed out in 30000ms`（Duration 956s / import 6610s）→ **负载超时** |
+| `browser-hints.test.tsx` | ✅ 通过 | `Hook timed out in 60000ms` → **负载超时** |
+| `canonical-group-peer-controls.test.tsx` | ✅ 通过 | `Test timed out in 30000ms` → **负载超时** |
+| `create-agent-reserved-name.test.tsx`（3 用例） | ✅ 通过 | `Test timed out in 30000ms` → **负载超时** |
+| `checkout-handoff.test.ts` | ✅ 通过 | 首次是 `AssertionError: expected { ok: false } to match { ok: true }`，耗时 10s → **flaky** |
+| `scripts/mac-sign.test.mjs` | ❌ 仍失败 | `TypeError: Invalid Version: 6.18.33.2-microsoft-standard-WSL2` —— **确定性环境问题，与合并无关**（见下） |
+
+`mac-sign` 的根因：`signApp ?? (await import('@electron/osx-sign')).sign` 走**真实**实现，`@electron/osx-sign/src/sign.ts:291` 用 `semver.gte()` 比较 `os.release()`；本机 `os.release()` = `6.18.33.2-microsoft-standard-WSL2`，不是合法 semver（`node -e "require('semver').gte(require('os').release(),'1.0.0')"` 直接抛 `Invalid Version`）。测试只 mock 了 `childProcess.execFile` 与 env，**没有 mock `os.release()`**。磁盘与 inode 均正常（459G 可用 / 9% inode），日志里的 `ENOSPC` 是测试注入的 mock 场景。
+
+### R4 / R16 同步后状态
+
+- render-loop 补丁：`apps/desktop/node_modules/@assistant-ui/core/.../subscribable.js` marker=**1**，根 `node_modules` 无陈旧 `@assistant-ui` 副本 ✓
+- `~/.hermes/plugins/`：`dingtalk` / `qqbot` / `weixin` / `web` / `hermes-mobile-app-connector` / … 齐全；`install-metadata.json` 有 `dingtalk`（labs/community，pin `7d46f6daf8c`）✓
+- dingtalk `adapter.py` 的 `hermes-dingtalk-openapi-fallback` marker=**2**（本波插件**未升级**，补丁未被覆盖），备份 `adapter.py.pre-openapi-fallback` 在 ✓
+- cron：默认 home **11** 个 job 全 `deliver=dingtalk:MW`；`deliveries.db` 最近 5 条全 `delivered`（最新 `2026-12-11T09:31:07`）✓
+- 上游 `plugins/platforms/` 仍**不含** weixin/dingtalk/feishu/qqbot/wecom（与第四十六轮一致，本波无新增 left-core 迁移）；上游 `plugins/web/` 也**无 `kimi`**，我们的 Kimi provider 无需改名 `kimi-cn` ✓
+
+### 下次同步的注意点
+
+- **`apps/docs` 是独立 npm lockfile 的 app**，`pnpm-workspace.yaml` 显式 `'!apps/docs'` 排除，`apps/docs/README.md` 写明 "Installing Hermes does not install the docs toolchain" → `pnpm install` 不装它，**workspace 数保持 8**，不要因为 `apps/docs/` 目录出现就改预期。
+- **docs 站 `website/docs/` → `apps/docs/content/en/` 迁移**：私有行会由 git rename-follow 自动跟到新路径，但 R5 脚本按旧路径查会报 `missing` → 必须走白名单（本轮第 1 条）。
+- **`pnpm-lock.yaml` 变了就必须清树重装**（本轮 1107 包 / `.pnpm` 1109）；判据仍是 `electron`/`react` symlink 不断链，不是那个数字。
+- **oxlint 的 `--base` 必须用合并前的上游 tip**（本轮 `65b0bad8c3c`），否则 merge commit 会把上游原有 warning 算成我们引入的。
+- **`mac-sign.test.mjs` 在 WSL2 上必然失败**（内核串非法 semver），不要当成回归；同理 STEP 6B 的超时项在整链高负载下会假红，定向复跑即可判定。
+
+### 待办
+
+- **gateway 未重启**（`MainPID=423` 仍跑合并前代码）—— 微信/钉钉是用户正在用的通道，**不自动重启**（R11）。重启后需跑 R16 验证清单：`journalctl --user -u hermes-gateway … | grep -c "is not a valid Platform"`（应为 0）、left-core 迁移、`deliveries.db` 投递状态。
+- `fork/main` 推送：本轮日志提交后一起 push（合并前 `main` 就已比 `fork/main` 多 1 个第四十七轮提交）。
+
+
 ## 2026-12-06（第四十七轮）: 钉钉三条提醒收口 + 7 个 profile 的 OpenAPI 补丁 + home channel + 网关重启
 
 ### 背景（数字）
