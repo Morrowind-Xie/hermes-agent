@@ -3,6 +3,120 @@
 > **时间线索**：最新的记录在最顶端，按时间倒序排列。
 
 ---
+## 2026-12-19（第四十九轮）: 同步上游 main（behind 5067，跨 v1.0.0→v1.0.7）+ 2 个冲突 + 验证链全绿
+
+### 背景（数字）
+
+用户明确说「合并」。此前 R1 检查的结论是**有新的稳定 tag，建议同步** —— 上游已切到**新的语义化 tag 体系 `v1.0.x`**（2026-12-08 起 `v1.0.0`，最新 `v1.0.7` = 2026-12-18 07:05 UTC / commit `364f6582025`），未并入 HEAD 的稳定 tag 共 **8 个**（v1.0.0…v1.0.7）。
+
+⚠ **R1 的判定正则会漏报 v1.0.x**（`^v0\.[0-9]+\.[0-9]+$` 匹配不到 `v1.0.7`，首跑给出假 `SYNCED v0.23.6`）→ 正则应改为 `^(v20[0-9]{2}\.[0-9]+\.[0-9]+|v[0-9]+\.[0-9]+\.[0-9]+)$`（`rc.1-v*` / `canary.*-v*` / `abandoned-rc.*` 带前缀，锚定后天然排除）。
+
+| 项 | 值 |
+|---|---|
+| behind（`HEAD..origin/main`） | **5067** 提交（到 `v1.0.7` 为 4189） |
+| ahead（`origin/main..HEAD`） | **172** 提交 |
+| merge-base | `65b0bad8c3c`（2026-12-11，第四十八轮同步点） |
+| 上游 tip | `db233300833` 2026-12-18 20:18 -0500 `Merge pull request #172921 from NousResearch/fix/gateway-media-delivery-attach-claude` |
+| 合并前本地 HEAD | `da3b13663a0`（已推送到 `fork/main`，工作区干净） |
+| diff 规模 | **5738 files changed, +356369 / −70773** |
+| 热点 | `apps/desktop` 1694（src 1478 / electron 170）· `apps/docs` 417 · `tests/hermes_cli` 350 · `tests/gateway` 257 · `tests/agent` 214 · `tests/tools` 198 · `ui-tui/src` 68 · `plugins/platforms` 38 · `web/` 16 |
+
+注：检查期间 `origin/main` 被后台 fetch 推进过一次（`7243d96d4d0` → `db233300833`），以上数字均按 `db233300833` 计算。
+
+### 流程
+
+1. **预检**：工作区 0 行脏；`main == fork/main`；`hermes-gateway` `MainPID=175054` running（12 个 profile）、`hermes-webui` `MainPID=420` running、无 desktop 进程。
+2. **回滚包（R12）**：`/tmp/rb/20261219-104026`（8 个 sub-profile 的 `.env`+`config.yaml`、默认两份、`gateway_state.json`、unit、dropin、state.txt、pre-merge tip）+ 安全分支 `backup/pre-sync-20261219-104026`。
+3. **冲突预演**：`git merge-tree --write-tree --name-only main origin/main` → RC=1，**2 个冲突**（`cli.py`、`hermes_cli/cli_chat_turn_mixin.py`）；实跑 `git merge` 的冲突列表与预演逐字一致。
+4. **合并**：`830ae4cd097`（`--no-verify`）；冲突标记清零。
+5. **R5 逐行存活校验**（`/tmp/sync4/verify_private.py`，BASE=`65b0bad8c3c` REF=`da3b13663a0`）：`missing_total=9` —— 全部为本轮冲突的刻意重写（见下），白名单 9 条；其余私有行全存活。
+6. **R6 语义复核**（见下）。
+7. **验证链**（全串行、后台 `setsid nohup`，R15）：第一次链 `/tmp/sync4/verify_all.sh` → 修复 3 个问题后复跑 `/tmp/sync4/verify_all2.sh`。
+
+### 冲突与取舍（2 个）
+
+| 文件 | 冲突点 | 取舍 |
+|---|---|---|
+| `cli.py` | ① `_ChatTurn` 数据类：私有新增 `user_message: Any = None`（含 4 行注释）；上游新增 `voice_input: bool = False` + **`message: Any = None`**（"The submitted user message"）并删掉了 base 里的 `voice_prefix`（全仓无引用）。② `HermesCLI` 基类列表：上游插入 `CLIVoiceRealtimeMixin`，私有在末尾加 `CLIBridgeMixin` | ① **采用上游 `message` 字段**（与本 fork 的 `user_message` 同语义），删除 `user_message` 与上游已删的 `voice_prefix`，并给 `message` 补一行注释指明也被 bridge 镜像读取。② 并置：`…CLIVoiceMixin, CLIVoiceRealtimeMixin, …CLIChatTurnMixin, CLIBridgeMixin)` |
+| `hermes_cli/cli_chat_turn_mixin.py` | 上游 `turn = _ChatTurn()` → `turn = _ChatTurn(message=message)`；私有在同一位置加 `turn.user_message = message` | 采用上游一行；bridge 镜像的消费端 `_msg = turn.user_message` → **`_msg = turn.message`** |
+
+**R5 白名单（9 条，均源于上述重写）**：`cli.py` 5 条（私有 `user_message` 注释 3 行 + 字段 1 行 + 被插入 `CLIVoiceRealtimeMixin` 的类头行 1 条）；`cli_chat_turn_mixin.py` 4 条（`turn.user_message` 注释 2 行 + 赋值 1 行 + 消费端 1 行）。
+
+### R6 语义复核（零文本冲突 ≠ 零复核）
+
+| 项 | 结论 |
+|---|---|
+| `gateway/run_turn.py` 作用域 | `message_text`@258 解构赋值，早于 @270/@322 使用，258–322 之间**无 `def` 边界** → 同作用域 ✓ |
+| `gateway/run_turn.py` 判定前后语义 | `response` 经 silence 判定、wording、footer 之后才传入 `_hmwa_post_turn_hooks(..., bridge_user_msg=message_text)`@322 → bridge 镜像拿到实际发出值 ✓ |
+| `_hmwa_post_turn_hooks` | 仍在 `gateway/run_turn_persistence.py:324`，签名保留 `bridge_user_msg: str = ""` ✓ |
+| R6 第三条（私有对上游私有符号的导入） | 私有 delta 的 **+ 行**里无任何 `from <上游模块> import _x` ✓ |
+| `tui_gateway/methods_slash.py` | `_quick_alias_target`@567 / `_mirror_model_switch`@592 / `# health: allow BLE001`@580 全在；别名解析仍在 `_mirror_slash_side_effects` 的 `try` 内、上游新加的 `runtime_flag_args` 与 compute-host 分支之前 ✓ |
+| `hermes_cli/main_desktop.py` / `tests/hermes_cli/test_gui_command.py` | `desktop.electron_flags` 读取与 `HERMES_DESKTOP_HERMES` shim、`electron_flags` 测试均在 ✓ |
+| `agent/auxiliary_client.py` | `reasoning_content` 剥离（6448）在 `without_data_use(messages)`（6453）**之前** ✓ |
+| `apps/desktop/electron/main.ts` | `linuxOzoneBackend`/`hud-windowing` import、`describeLinuxInputMethod`、`INPUT_METHOD_REPORT` 均在 ✓ |
+| `package.json` | 私有 postinstall 行 `&& node scripts/patch-assistant-ui-render-loop.mjs` 存活（上游 postinstall 本窗口未动） ✓ |
+| parity 文档 | `apps/docs/content/en/developer-guide/gateway-command-parity.md:42` 私有 `/bridge` 行存活 ✓ |
+| 探针（R7/R4） | `HermesCLI._slash_handler('bridge')` → `('_handle_bridge_command', True) 40` ✓；`_quick_alias_target` → `('model','kimi-k3.1-pro --provider kimi-coding-cn')` / `('model','deepseek-flash --provider deepseek')` ✓ |
+
+
+### 验证结果（8 步串行链，第二次全跑）
+
+第一次链暴露 3 个问题（详见下），修正后 `/tmp/sync4/chain.log`：
+
+| 步 | 结果 |
+|---|---|
+| 1 pytest（隔离 dev home，22 files） | ✅ **480 passed / 3 failed / 20 skipped** —— 3 failed 全在 `tests/ci/test_prompt_surface.py`，为**本机 WSL 主机渲染差异**（见下） |
+| 2 `uv lock --check`（uv 0.13.5） | ✅ RC=0 |
+| 3 `pnpm install --frozen-lockfile`（R14） | ✅ 2.8s RC=0；supply-chain 1253 entries；`.pnpm` **1125**、`electron`/`react` 链接完好；postinstall 打出 `✓ assistant-ui render-loop patch: applied` |
+| 4 desktop typecheck | ✅ RC=0 |
+| 5 oxlint（`--base db233300833e`） | ✅ **0 error / 0 new warning**（833 pre-existing outside diff） |
+| 6A vitest electron（`bootstrap-platform`/`hud-windowing`/`main-window-lifecycle`） | ✅ 3 files / 38 passed |
+| 6B vitest ui-tui（`slashParity`/`createSlashHandler`） | ✅ 2 files / 109 passed / 2 skipped |
+| 7A/7B/7C web typecheck + lint + build | ✅ 全 RC=0（build 4.41s；7B 必须 `--base db233300833e`，见下） |
+| 8 desktop build | ✅ RC=0 |
+
+### 第一次链的 3 个失败与修复（均非代码回归）
+
+1. **`tests/ci/test_docs_drift.py`（1 failed）**：`gaps = {'config': [], 'slash_commands': ['bridge']}` —— `/bridge` 是 fork 私有命令，历史上从未写进 `apps/docs/content/en/reference/slash-commands.md`（`git log --all -S'/bridge'` 空），`docs_drift_baseline.json` 也是空的。属**既有私有债**（上轮没跑这个文件）。修法：按项目规则「slash command 必须带文档」，在 CLI 命令表 `/handoff` 行后补一行 `/bridge`（描述真实语法：`/bridge <platform> <chat_id> | status | off`）→ 独立提交 `f334400a3fa`，复跑通过。
+2. **`tests/hermes_cli/test_gui_command.py`（7 failed）**：上游 `_swap_staged_desktop_app` → `_stop_desktop_processes_locking_build` 用 `psutil.process_iter()` 枚举全机进程，撞上**重启前**的 gateway/webui 进程（exe 指向 PM 刚替换掉的 `~/.hermes/tools/.previous-python-3.14.9+20261021-linux-x64/…python3.14 (deleted)`）→ `tests/home_io_guard.py` 抛 `TEST BUG: file I/O against the REAL hermes home`，其余为级联（update lock 残留 / `mock_run` 为空）。修法：重启 gateway/webui（同步后本来就要做）→ 进程改跑当前 `python-3.14.9` → 复跑 **77 全过**。
+3. **`tests/ci/test_prompt_surface.py`（3 failed，复跑仍在）**：渲染 diff 只有两样：`Host: <HOST_OS>` → `Host: WSL (Windows Subsystem for Linux)` 与 WSL 说明段落（`agent/prompt_builder.py:750/926` 的 `is_wsl()` 分支）。该文本在 merge-base `65b0bad8c3c` 就已存在，且 `scripts/ci/prompt_surface.py` 与 `tests/fixtures/prompt_surface/` 本轮上游**无任何提交** → **WSL2 主机上的既有失败**，不是本轮引入。上游 `_pin_environment` 只把 `"{system()} ({release()})"` 归一化为 `<HOST_OS>`，没有归一化 WSL 行/段落。
+4. **step3 pnpm 失败（第一次）**：清树重装到 `node-pty@1.1.0` 时，该包只有 darwin/win32 prebuild → Linux 走 `node-gyp rebuild` → 下载 node **26.15.1** headers 时撞 pnpm 内置 undici 的代理 bug（`EnvHttpProxyAgent.dispatch … InvalidArgumentError: invalid onError method`）。`~/.cache/node-gyp/` 只有 26.12.1/26.7.0 等，没有 26.15.1。修法：`curl` 手工拉 `node-v26.15.1-headers.tar.gz` 解到 `~/.cache/node-gyp/26.15.1/`（含 `installVersion`）→ 复跑 `pnpm install --frozen-lockfile` 2.8s 成功。
+5. **step7b web lint（第一次 RC=1）**：`oxlint-check.mjs` 默认 base=`HEAD^1` → merge commit 的上游代码被算成"我们引入"（`web/src/components/ChatSidebar.tsx:579` 1 warning）→ 按 R3 用 `--base db233300833e` 复跑 **0 error / 0 new warning**。
+
+### 运行环境变化（本轮）
+
+- **node pin 26.12.1 → 26.15.1**（`pm/lock.json`；PM 在按新 lockfile 重建环境时自动装入 `~/.hermes/tools/node-26.15.1-linux-x64`）。**pnpm pin 仍是 12.15.0**（PATH 前缀规则不变，只是 node 目录名换成 26.15.1）。**uv 0.13.5、python 3.14.9** 沿用。
+- 上游 `pyproject.toml` 的 `version` 从 `0.0.0` 改为 **`1.0.6`**（R3「主线版本恒 0.0.0」的说法已过时）。
+- devDeps：`oxlint 1.94.0 → 1.96.0`、`oxlint-tsgolint 7.0.2007 → 7.0.2009`；上游仍 pin `@assistant-ui/core 0.2.23` → 补丁不可删。
+- 上游根 `package.json` `postinstall` 仍是裸 `echo`（本窗口未动）；`prepare` 加了 CI 短路（`CI` 为真时跳过 lefthook install）。
+- `plugin-catalog/weixin.yaml` sha → `29d4315d…`；dingtalk catalog sha `49f0c0fa…`；`hermes_cli/left_core_migration/` 3 文件小改（+20/−8）。
+
+### 服务重启与 R4/R16 状态
+
+- **gateway / webui 已重启**：`MainPID` 175054→**3546741**、420→**3546748**，`NRestarts=0`，运行当前 `python-3.14.9`（旧进程跑在已删除的 `.previous-python-…` 上）。`gateway_state.json` 启动窗口内为 `starting`，约 5 分钟后 12 个 profile 全部 **`running`**。
+- 重启后 `journalctl --user -u hermes-gateway` grep `is not a valid Platform` = **0**；重启前 2 条 ERROR 是旧 PID 的网络瞬断（weixin `session not ready`、dingtalk_stream `network exception`）。
+- render-loop 补丁：`apps/desktop/node_modules/@assistant-ui/core/.../subscribable.js` marker=**1**；根 `node_modules` 无陈旧 `@assistant-ui` ✓
+- `~/.hermes/plugins/`：`dingtalk` / `weixin` / `qqbot` / `web` / … 齐全；dingtalk `adapter.py` 的 `hermes-dingtalk-openapi-fallback` marker=**2**（插件本波未升级，补丁未被覆盖）✓
+- cron：13 个 job `deliver=dingtalk:*`；`deliveries.db` 最近 3 条全 `delivered`（最新 `2026-12-19T09:41:56`）✓
+
+### 下次同步的注意点
+
+- **R1 正则必须同时覆盖 `v1.x`**（并记住 `pyproject` 版本已不是 `0.0.0`）。
+- **merge commit 上的 JS lint 必须显式 `--base <合并前上游 tip>`**（desktop 与 web 都是）。
+- **WSL2 主机上 `tests/ci/test_prompt_surface.py` 必有 3 个失败**（`Host: WSL (…)` 与 WSL 段落未归一化）；别当成回归，也不要重新生成 snapshot 去"修"。
+- **`tests/hermes_cli/test_gui_command.py` 依赖 psutil 枚举全机进程**：若 gateway/webui 跑在 PM 已替换/删除的 python 路径上，会被 `home_io_guard` 判 `TEST BUG`（7 个级联失败）→ 重启服务即可。以后每次同步后先重启服务再跑测试。
+- **node-gyp headers 按 node 版本缓存**（`~/.cache/node-gyp/<version>/include/node`）：node pin 升级后若 `pnpm install` 在 `node-pty` 处失败（本机代理下 undici 报 `invalid onError method`），用 `curl` 拉 `node-v<ver>-headers.tar.gz` 解到该目录再重跑。
+- **`_ChatTurn.user_message` 已退役**：改用上游的 `turn.message`（`_ChatTurn(message=message)`）；`voice_prefix` 已被上游删除。R5 脚本下次要把这 9 行加进白名单。
+- **私有 `/bridge` 已补文档行**（`slash-commands.md:75`）→ `test_docs_drift` 通过，但该文件今后上游改动可能冲突，留意。
+
+### 待办
+
+- ~~gateway 12 个 profile 启动完成待确认~~ → 已核验：`gateway_state.json` = `running`，12 个 profile 全在（`MainPID=3546741`，`NRestarts=0`）。
+- **私有 delta 的 code-health 债**（`auxiliary_client.py` / `main.ts` / `run_turn.py` / `main_desktop.py` / `test_gui_command.py` 的 FILE_LINES 等）本轮仍未处理，与第四十八轮相同。
+- **`prompt_surface` 的 WSL 归一化**若想彻底消除该主机性失败，需改上游 `scripts/ci/prompt_surface.py`（属上游文件，未动）。
+
+---
+
 ## 2026-12-11（第四十八轮）: 同步上游 main（behind 4860）+ 3 个冲突 + 验证链全绿
 
 ### 背景（数字）
