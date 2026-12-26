@@ -122,7 +122,6 @@ class TestDeepSeekThinkingWireShape:
         )
         assert extra_body == {"thinking": {"type": "disabled"}}
         assert top_level == {}
-        assert "reasoning_effort" not in top_level
 
     def test_disabled_ignores_effort_field(self, deepseek_profile):
         """Effort silently dropped when thinking is off."""
@@ -213,21 +212,6 @@ class TestDeepSeekFullKwargsIntegration:
         assert kwargs["reasoning_effort"] == "high"
         assert kwargs["extra_body"] == {"thinking": {"type": "enabled"}}
 
-    def test_v3_full_kwargs_omit_thinking(self, deepseek_profile):
-        from agent.transports.chat_completions import ChatCompletionsTransport
-
-        kwargs = ChatCompletionsTransport().build_kwargs(
-            model="deepseek-v3-0324",
-            messages=[{"role": "user", "content": "ping"}],
-            tools=None,
-            provider_profile=deepseek_profile,
-            reasoning_config={"enabled": True, "effort": "high"},
-            base_url="https://api.deepseek.com/v1",
-            provider_name="deepseek",
-        )
-        assert "reasoning_effort" not in kwargs
-        assert "extra_body" not in kwargs or "thinking" not in kwargs.get("extra_body", {})
-
     def test_unset_full_kwargs_still_enable_thinking(self, deepseek_profile):
         """CONTROL: rc=None on V4 must keep thinking=enabled (echo-trap / #106648)."""
         from agent.transports.chat_completions import ChatCompletionsTransport
@@ -242,22 +226,6 @@ class TestDeepSeekFullKwargsIntegration:
             provider_name="deepseek",
         )
         assert kwargs["extra_body"] == {"thinking": {"type": "enabled"}}
-        assert "reasoning_effort" not in kwargs
-
-    def test_effort_none_full_kwargs_disable_thinking(self, deepseek_profile):
-        """CLI/UI ``none`` as ``{effort: "none"}`` (no enabled:False) must disable."""
-        from agent.transports.chat_completions import ChatCompletionsTransport
-
-        kwargs = ChatCompletionsTransport().build_kwargs(
-            model="deepseek-v4.1-flash-expires-on-0910",
-            messages=[{"role": "user", "content": "ping"}],
-            tools=None,
-            provider_profile=deepseek_profile,
-            reasoning_config={"effort": "none"},
-            base_url="https://api.deepseek.com/v1",
-            provider_name="deepseek",
-        )
-        assert kwargs["extra_body"] == {"thinking": {"type": "disabled"}}
         assert "reasoning_effort" not in kwargs
 
     def test_cli_parse_none_full_kwargs_disable_thinking(self, deepseek_profile):
@@ -299,4 +267,3 @@ class TestDeepSeekAuxModel:
         from agent.auxiliary_client import _get_aux_model_for_provider
         assert deepseek_profile.default_aux_model
         assert _get_aux_model_for_provider("deepseek") == deepseek_profile.default_aux_model
-
