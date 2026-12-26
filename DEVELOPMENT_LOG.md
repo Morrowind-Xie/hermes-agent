@@ -3,6 +3,94 @@
 > **时间线索**：最新的记录在最顶端，按时间倒序排列。
 
 ---
+
+## 2026-12-21（第五十一轮 · 运维修复）: coding profile 的「巡检推动」cron 改投钉钉 + 11 个 profile 的 DingTalk 补丁被插件升级覆盖后重补
+
+### 背景（数字）
+
+- 用户先问 gateway 是否在跑：`systemctl` `MainPID=517` `ActiveState=active` `NRestarts=0`（09:08:38 起）；上一代 `pid=416` 于 `2026-12-20T15:53:19Z` 后非干净退出（账本 `exited UNCLEANLY`，非 OOM）→ 约 9 小时无网关。
+- 顺带查出 `coding` profile 的 cron job `70644747df79`「巡检推动」（`0 9 * * *`，`no_agent` 脚本 `monitor_alert.py`）`deliver=origin` 且 `origin=null` → 退到 weixin，而 coding profile `weixin.enabled=false` → 每天 09:00 `delivery_failed: platform 'weixin' not configured/enabled`（`profiles/coding/cron/deliveries.db` 12-17..12-21 全失败，12-21 09:12 那次 also failed）。
+
+### 改动
+
+| # | 对象 | 改动 |
+|---|---|---|
+| 1 | `~/.hermes/profiles/coding/cron/jobs.json` | `70644747df79`：`"deliver": "origin"` → `"dingtalk:cidijaluW7EsiD+MjAylyAzglEAGB5aJs3dyU/xvqZLeug="`（coding profile **自己** `state/dingtalk_contacts.json` 的 MW DM 会话 id：`is_group=false`、`staff_id=2007694155-90533195`；与全局 home 的 `cidPwT0Mde…` 不是同一个 bot 会话，不能混用）。备份 `jobs.json.bak-20261221-deliver`（同为改时用 editor 直改 jobs.json —— Cline 终端被 heredoc 卡死，R15 同型）。 |
+| 2 | 11 个 profile 的 `plugins/dingtalk/adapter.py` | **全部 seed 被打回上游原版**（marker `text=0 media=0`，仅全局 `~/.hermes/plugins/dingtalk` 还是 `text=2 media=5`）——插件升级覆盖（12-04/12-05 的原备份仍在）。重跑 `python3 scripts/patch-dingtalk-openapi-fallback.py --home ~/.hermes/profiles/<p>` × 11（coding/exam/fitness/invest/music/topic1…topic5/work）→ 全部 `text: applied; media: applied`，复跑 `already applied`（幂等）；`text=2 media=5 py_compile=ok`。 |
+| 3 | 回滚包 | `/tmp/rb/20261221-200436`（8 项：default/11 profile 的 env+config、8 个 jobs.json、`gateway_state.json`、`unit.service`、`state.txt`）+ `/tmp/rb/LATEST`。 |
+| 4 | 重启 | `timeout 120 systemctl --user restart hermes-gateway` RC=0，`MainPID 517 → 680170`，`NRestarts=0`；启动 20:06:03→20:09:53（约 3 分 50 秒，12 profile × MCP 发现 ~10.5s）；`gateway_state=running`，12 profile + `weixin/api_server/webhook/qqbot/dingtalk` 全 `connected`（`writer_pid=680170`）；`journalctl` `is not a valid Platform`/`Traceback` = 0。 |
+
+### 验证（端到端）
+
+| 口径 | 结果 |
+|---|---|
+| CLI 回读 | `hermes -p coding cron list`：`Deliver: dingtalk:cidijaluW7EsiD+MzAy…`（`2026-12-22T09:00:00+08:00` next） |
+| ⚠ 无效验证 1：`hermes -p coding cron run` | **在 CLI 进程内同步跑**（`_cron_api` → `tools.cronjob_tools.cronjob`），无 live adapter → 落插件 `_standalone_send` → 要求 `DINGTALK_WEBHOOK_URL` → `DingTalk not configured…`。**不代表 gateway 定时路径**，别拿它当判据 |
+| ⚠ 无效验证 2：把 `next_run_at` 改成当前时刻让 ticker 触发 | 被调度器判 missed 后**快进回 09:00，不执行**（`jobs.json` 20:11:44 写入后 75s 内已回写 `2026-12-22T09:00:00`） |
+| ✅ 有效验证：控制套接字 `cron-run-now`（dashboard Run now，`gateway/cron_fire.py`，在 gateway 进程内用 `_delivery_adapters(runner, profile)`） | `query_gateway_control_checked(Path("~/.hermes"), "cron-run-now", params={"job_id":"70644747df79","home":"~/.hermes/profiles/coding","force":False})` → `reached=True`，`{'status':202,'body':{'claimed':True}}` |
+| 投递结果 | `profiles/coding/cron/deliveries.db` **`2026-12-21T20:13:28|delivered|`**；job `last_status=ok`、`last_delivery_error=None`、`last_run_at=20:13:34`；`next_run_at` 自动回写 `2026-12-22T09:00:00` |
+| 适配器日志 | `profiles/coding/logs/gateway.log` 20:13:28 `[Dingtalk] No session_webhook for chat_id=cidijaluW7EsiD+MjAylyAzg — sending via robot OpenAPI` → 20:13:33 `[Dingtalk] OpenAPI sampleMarkdown sent (dm)` |
+
+### 下次同步 / 运维注意点
+
+1. **插件升级会再覆盖 profile 内 `adapter.py`**（R4 已记）——每次 `hermes plugins update` / left-core 迁移后，用 marker 判据复查：`grep -c hermes-dingtalk-openapi-fallback <home>/plugins/dingtalk/adapter.py`（期望 2）+ `grep -c hermes-dingtalk-media-upload`（期望 5），缺就重跑 `scripts/patch-dingtalk-openapi-fallback.py --home <home>` × N。
+2. **改完 adapter 必须重启 gateway**——cron 投递走 gateway 进程内 live adapter（`_live_adapter` → `get_active_profile_name()` → `_authorization_adapter(platform, profile)`），旧类在内存里不热更新。
+3. **验证投递的判据**：不要用 `hermes cron run`（CLI 进程内 standalone 路径），用 `cron-run-now` 控制套接字（或 dashboard 的 Run now）+ `deliveries.db`；单条「`hermes cron list` 显示 ok」不等于送到了（R16）。
+4. coding profile 没有 `platforms.dingtalk.home_channel` / `DINGTALK_HOME_CHANNEL`（7 个 profile 都没有；12-06 设的只在全局 home 生效/后来丢了）——所以只能写显式 `dingtalk:<chat_id>`，不能写裸 `dingtalk`。
+5. Cline 终端里跑 `python3 - <<'PY'` heredoc 会再次把 shell 卡死（两次，连 `echo` 都不回执，后台 `setsid` 命令也不落地）；恢复只有 VS Code Kill All Terminals。**长任务/脚本一律写文件 + `python3 /tmp/x.py` 或 `setsid nohup … > log` + `read_files` 轮询**。
+
+### 待办（未自动做）
+
+- **invest profile 同样有 5 个 `deliver=origin` + `origin=null` 的 job**（`95d8cbb3bc70` / `6b66b84c519d` / `3f44da1fa62f` / `123cd7e5be48`(origin=dingtalk 已 ok) / `9b436c634d6b`(origin=dingtalk；上次 `No valid session_webhook` 失败，补丁+重启后下次应恢复)）——其中 4 个同样卡在 weixin 未启用；要改投钉钉需用户确认（本轮只改 coding 那一个）。
+- `coding` / 其他 profile 的 `platforms.dingtalk.home_channel` 仍未设（可选：设上后裸 `dingtalk` 目标可用）。
+
+---
+
+
+## 2026-12-19（附 · 第五十轮）: DeepSeek V4 思考强度词表对齐官方映射（low/high/max 三档）
+
+### 背景
+
+用户问「DeepSeek V4 Flash 支持几档思维强度」。核对 DeepSeek 官方文档（`api-docs.deepseek.com/guides/thinking_mode`，2026-12-19 抓取）+ 实测 `deepseek-flash`（V4.1-Flash-1214，本机 key，最小请求）：
+
+- 官方：开关 `{"thinking":{"type":"enabled/disabled"}}`；`reasoning_effort` 文档列的值是 `low/high/max`；**默认 thinking 开 + effort=high**。
+- 官方映射表：`minimal→low`、`low→low`、`medium→high`、`high→high`、`xhigh→**high**`、`max→max`、`ultra→max` → **实际只有 3 档（low/high/max）+ 关闭**。
+- 实测（组合题，每档 3 次，`reasoning_tokens` 均值）：low **189** / medium 224 / high 246 / xhigh 203 / max **309** / ultra 275 → medium/high/xhigh 同档、max 最高（与官方表一致）；7 个名字全部 HTTP 200（无 400）；`thinking=disabled` 无 `reasoning_content`/`reasoning_tokens`。
+
+Hermes 原词表（`agent/reasoning_effort.py:92-94`）是 `("low","medium","high","max")` + `{"xhigh":"max"}`：
+- `medium` 当独立档发 → 服务端折成 high（**不省 token**）；
+- `xhigh` 被 Hermes 升到 `max` → 比 DeepSeek 原生语义**贵一档**（提交 `f7d90c94103` 沿用了旧 profile 写法，未对现行官方映射校验）。
+
+### 改动（用户确认「应用最小补丁」）
+
+| 文件 | 改动 |
+|---|---|
+| `agent/reasoning_effort.py` | `DEEPSEEK_V4_EFFORTS = ("low","high","max")`；`DEEPSEEK_V4_OVERRIDES = {"medium":"high","xhigh":"high"}`（注释写明官方映射 + 实测日期）。**上游共享文件 → 私有偏离，同步时复核** |
+| `tests/plugins/model_providers/test_deepseek_profile.py` | 断言重写：low/high/max 透传；medium/xhigh（含大小写/空白）→ high；max 顶档；minimal→low、ultra→max |
+| `tests/plugins/model_providers/test_opencode_go_profile.py` | opencode-go 的 DeepSeek 分支共用同一常量：xhigh→high、max→max |
+| `tests/fixtures/provider_wire_snapshot_variants.json` | 重生成，仅 2 行：`variant:deepseek-flash`、`variant:opencode-go-deepseek` 的 `xhigh` 单元 `reasoning_effort: max` → `high` |
+
+连带：`opencode-go` 的 DeepSeek 模型共用该常量；`/reasoning` 菜单仍列出 medium/xhigh（钳制在 profile hook 内，`effort_display_label` 的 `(sends …)` 不标注这一层）。
+
+### 验证
+
+- `scripts/run_tests.sh`（隔离 dev home，R10/R15）：8 个文件 **278 passed / 0 failed** —— `test_deepseek_profile.py` 42、`test_opencode_go_profile.py` 31、`test_thinking_toggle_parity.py` 18、`test_reasoning_effort_module.py` 31、`test_deepseek_reasoning_content_echo.py` 21、`test_reasoning_command.py` 20、`test_provider_wire_snapshot_variants.py` 36、`test_provider_wire_snapshot.py` 79。
+- `just ruff`（3 个 py）→ `All checks passed!`
+- 行为抽查（测试环境 3.14 解释器）：`minimal→low / low→low / medium→high / high→high / xhigh→high / max→max / ultra→max / none→thinking disabled` ✓
+- ⚠ 快照更新**不能**走 `run_tests.sh`：它 `env -i` 只转发白名单变量，`HERMES_UPDATE_WIRE_SNAPSHOT=1` 会被丢掉且静默地跑成"失败 2 例"。要用测试环境解释器直跑 `python -m pytest tests/agent/transports/test_provider_wire_snapshot_variants.py`（环境路径见 `~/.hermes/installs/7009bded74a48963/test-environment/active.json` 的 `generation`）。
+
+### 下次同步的注意点
+
+1. `agent/reasoning_effort.py` 的 `DEEPSEEK_V4_EFFORTS/OVERRIDES` 现在是**私有偏离**（上游 = 4 值 + `{"xhigh":"max"}`）。同步若该区冲突：先看 DeepSeek 文档是否已变，再决定保留还是撤回。
+2. `tests/fixtures/provider_wire_snapshot_variants.json` 的两个 DeepSeek `xhigh` 单元随该常量变；上游重跑快照会冲突。
+3. 若上游已自行改成 3 档，本 delta 自动对齐，可撤掉。
+
+### 待办
+
+无（纯逻辑词表改动，未重启任何服务；网关/桌面/CLI 下次起进程即生效）。
+
+---
+
 ## 2026-12-19（第四十九轮）: 同步上游 main（behind 5067，跨 v1.0.0→v1.0.7）+ 2 个冲突 + 验证链全绿
 
 ### 背景（数字）

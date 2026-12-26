@@ -45,21 +45,45 @@ class TestDeepSeekThinkingWireShape:
         assert top_level == {}
 
 
-    @pytest.mark.parametrize("effort", ["low", "medium", "high"])
+    @pytest.mark.parametrize("effort", ["low", "high", "max"])
     def test_standard_efforts_pass_through(self, deepseek_profile, effort):
+        """DeepSeek's three real thinking tiers (low/high/max) go verbatim."""
         _, top_level = deepseek_profile.build_api_kwargs_extras(
             reasoning_config={"enabled": True, "effort": effort},
             model="deepseek-v4-pro",
         )
         assert top_level == {"reasoning_effort": effort}
 
-    @pytest.mark.parametrize("effort", ["xhigh", "max", "MAX", "  Max  "])
-    def test_xhigh_and_max_normalize_to_max(self, deepseek_profile, effort):
+    @pytest.mark.parametrize("effort", ["medium", "Medium", "  MEDIUM  ", "xhigh", "XHIGH", "  xhigh  "])
+    def test_medium_and_xhigh_map_to_high(self, deepseek_profile, effort):
+        """DeepSeek folds medium and xhigh onto high (its documented mapping table).
+
+        Neither is a distinct wire tier, so a Hermes request for either must send ``high``;
+        /reasoning still lists them (this clamp lives in the profile hook, so the route's
+        display label does not annotate it).
+        """
+        _, top_level = deepseek_profile.build_api_kwargs_extras(
+            reasoning_config={"enabled": True, "effort": effort},
+            model="deepseek-v4-pro",
+        )
+        assert top_level == {"reasoning_effort": "high"}
+
+    @pytest.mark.parametrize("effort", ["max", "MAX", "  Max  "])
+    def test_max_is_the_top_tier(self, deepseek_profile, effort):
         _, top_level = deepseek_profile.build_api_kwargs_extras(
             reasoning_config={"enabled": True, "effort": effort},
             model="deepseek-v4-pro",
         )
         assert top_level == {"reasoning_effort": "max"}
+
+    @pytest.mark.parametrize(("effort", "expected"), [("minimal", "low"), ("ultra", "max")])
+    def test_outer_ladder_levels_clamp_to_documented_tiers(self, deepseek_profile, effort, expected):
+        """minimal degrades to low (never below) and ultra reaches max — the nearest-weaker clamp."""
+        _, top_level = deepseek_profile.build_api_kwargs_extras(
+            reasoning_config={"enabled": True, "effort": effort},
+            model="deepseek-v4-pro",
+        )
+        assert top_level == {"reasoning_effort": expected}
 
     def test_explicitly_disabled_sends_disabled_marker(self, deepseek_profile):
         """``reasoning_config.enabled=False`` → ``thinking.type=disabled``.

@@ -89,9 +89,12 @@ GLM52_OVERRIDES: dict[str, str] = {"xhigh": "max"}
 GLM53_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "max")
 GLM53_OVERRIDES: dict[str, str] = {"xhigh": "max"}
 
-#: DeepSeek V4 OpenAI-compat endpoint; ``xhigh`` requests the top tier.
-DEEPSEEK_V4_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "max")
-DEEPSEEK_V4_OVERRIDES: dict[str, str] = {"xhigh": "max"}
+#: DeepSeek V4 OpenAI-compat endpoint. DeepSeek documents three thinking tiers — ``low``/``high``/
+#: ``max`` — and folds the rest down itself: minimal→low, medium→high, xhigh→high, ultra→max
+#: (api-docs.deepseek.com/guides/thinking_mode; live-probed 2026-12-19 on ``deepseek-flash`` =
+#: V4.1-Flash-1214, where low < high < max separated and medium/xhigh clustered with high).
+DEEPSEEK_V4_EFFORTS: tuple[str, ...] = ("low", "high", "max")
+DEEPSEEK_V4_OVERRIDES: dict[str, str] = {"medium": "high", "xhigh": "high"}
 
 #: Ollama Cloud /v1/chat/completions: rejects ``minimal`` with HTTP 400.
 OLLAMA_CLOUD_EFFORTS: tuple[str, ...] = ("none", "low", "medium", "high", "max")

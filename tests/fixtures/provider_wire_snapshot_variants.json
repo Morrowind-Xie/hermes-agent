@@ -3831,7 +3831,7 @@
     }
    ],
    "model": "deepseek-flash",
-   "reasoning_effort": "max",
+   "reasoning_effort": "high",
    "timeout": 1800.0,
    "tools": [
     {
@@ -5593,7 +5593,7 @@
     }
    ],
    "model": "deepseek-v4-pro",
-   "reasoning_effort": "max",
+   "reasoning_effort": "high",
    "timeout": 1800.0,
    "tools": [
     {
