@@ -113,18 +113,18 @@ ExecStart=<repo>/.hermes/bin/hermes dashboard --port 9119 --no-open
 
 **排查口诀**：看到 `pydantic_core._pydantic_core` / `mcp` / `_cffi_backend` 缺失的报错，**先查启动命令的解释器版本**，不要去 pip 装包。
 
-## R14 · JS 依赖安装固定走 pnpm 12.15.0 + PM store 的 Node 26.12.1（2026-11-06 改定）
+## R14 · JS 依赖安装固定走 pnpm 12.15.0 + PM store 的 Node 26.15.1（2026-11-06 改定；node pin 2026-12-19 起 26.15.1）
 
 **背景：上游已从 npm 迁移到 pnpm**（`53a6ced422` `chore/pnpm-switch`）。`package-lock.json` 与 `.npmrc` 已被删除，取而代之 `pnpm-lock.yaml` + `pnpm-workspace.yaml`（`engineStrict` / `minimumReleaseAge: 20160` / `sideEffectsCache: false` / `strictDepBuilds: true` 全在里面）。根 `package.json` 的 `preinstall` 会 `exit(1)` 拒绝任何非 pnpm 安装。
 
 **版本门（2026-11-13 起改形）**：`devEngines.packageManager` **已被上游删除**。现在由三处合成：
 - 根 `package.json` 的 `engines.pnpm = "^12"` → pnpm ≤11 直接 `ERR_PNPM_UNSUPPORTED_ENGINE`
 - `engines.npm` 的**值本身是一句拒绝提示**（`npm is refused here: run pnpm install --frozen-lockfile at the repository root`）
-- 根 `preinstall` 从 **`pm/lock.json` 的 `packages.pnpm.version`** 读出 pin 并**精确比对**（不是范围）：`ua === 'pnpm/' + pin` 才放行。**当前 pin = `12.15.0`，node pin = `26.12.1`**，与本机完全相同。
+- 根 `preinstall` 从 **`pm/lock.json` 的 `packages.pnpm.version`** 读出 pin 并**精确比对**（不是范围）：`ua === 'pnpm/' + pin` 才放行。**当前 pin = `12.15.0`，node pin = `26.15.1`**（第四十九轮起；此前 26.12.1），与本机完全相同。
   ⚠ 这条是**精确匹配**（不是 semver）→ 升级 pnpm 必须同时改 `pm/lock.json`，否则 `pnpm install` 直接 exit 1。
 
 **本机布局（2026-11-06 定案，零额外安装已就位）**：
-- node 26.12.1：`~/.hermes/tools/node-26.12.1-linux-x64`（`engines.node = ">=26"`）
+- node 26.15.1：`~/.hermes/tools/node-26.15.1-linux-x64`（`engines.node = ">=26"`）
 - pnpm 12.15.0：`~/.hermes/tools/pnpm-12.15.0-linux-x64`，`bin/pnpm` → `../pnpm`（57 MB native 二进制）
   - 安装方式：`npm install --prefix <该目录> pnpm@12.15.0`。npm 12 的 allowScripts 会**跳过** pnpm 的 `install.js`，但包内已自带 linux-x64 二进制。
   - ⚠ **该目录会被 PM 重布局**（2026-11-13 实测）：PM 重新装 tools 时把二进制直接放到目录根（`pnpm`、`dist/`、`package.json`），**`node_modules/` 与 `bin/` 都不再有** → 我们的 `bin/pnpm` symlink 随之消失，`pnpm --version` 回落到系统 `/usr/local/bin/pnpm` 的 **10.28.2** → `ERR_PNPM_UNSUPPORTED_ENGINE`（`expected ^12, got 10.28.2`）。**修法**：`mkdir -p <dir>/bin && ln -sf ../pnpm <dir>/bin/pnpm && ln -sf ../pnpm <dir>/bin/pnpx`。
@@ -133,7 +133,7 @@ ExecStart=<repo>/.hermes/bin/hermes dashboard --port 9119 --no-open
 **规则**：安装 + 运行 tsc/oxlint/vitest/build 一律用同一条 PATH 前缀：
 
 ```bash
-export PATH="$HOME/.hermes/tools/node-26.12.1-linux-x64/bin:$HOME/.hermes/tools/pnpm-12.15.0-linux-x64/bin:$PATH"
+export PATH="$HOME/.hermes/tools/node-26.15.1-linux-x64/bin:$HOME/.hermes/tools/pnpm-12.15.0-linux-x64/bin:$PATH"
 pnpm install --frozen-lockfile
 ```
 

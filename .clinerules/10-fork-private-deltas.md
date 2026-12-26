@@ -100,7 +100,7 @@ git diff 90d6b98fd8 0cd738bcc1 --name-only | xargs grep -nE 'from (gateway|herme
 | 触发 | `recover_at_startup()`，gateway/agent 启动时跑，**每进程每 home 一次**（`settings_fingerprint` 变了才重试，最多 3 轮） |
 | 判据 | `feature_in_use(home)`：`platforms.<x>.enabled` + token/account，或 `.env` 的 `WEIXIN_TOKEN`+`WEIXIN_ACCOUNT_ID` / `DINGTALK_CLIENT_ID`+`SECRET` |
 | consent | 非交互进程（gateway/桌面后端）= `security.allow_lazy_installs`（本机 8 个 home 均为 `true` → 自动装，不问） |
-| **不要指望 `default`** | `plugin-catalog/weixin.yaml` 是 `default: ">=0.24.0"`，在 v0.23.x 上**不生效**（`default` 判据同 `requires_hermes`，`running_hermes_version()` 取 `version_info.base_version`）→ 实际走的是 left-core 迁移路径 |
+| **`default` 自 v1.1.x 起生效** | `plugin-catalog/weixin.yaml` / `qqbot.yaml` 是 `default: ">=0.24.0"`：v0.23.x 上不生效（走 left-core 迁移路径），**升到 v1.1.x 后判据满足**（`default` 判据同 `requires_hermes`，`running_hermes_version()` 取 `version_info.base_version`）→ `default-plugins.settled` 的 `defaults` 不再是 `[]`（2026-12-26 实测 `["google","hermes-mobile-app-connector","qqbot","weixin"]`，identity=合并 commit）。四个都已在 `~/.hermes/plugins/`，无需额外安装 |
 | 耗时 | clone 官方仓库 + 用 PM worker 装插件 Python 依赖（dingtalk 要 `dingtalk-stream`/`alibabacloud-dingtalk`/`qrcode`/`websockets`），**首次可达数分钟**；`~/.hermes/cache/left-core.installing-<name>` 是进行中标记 |
 | 记录 | `~/.hermes/plugins/.install-metadata.json`（catalog pin/repo/tier）+ `~/.hermes/cache/default-plugins.settled`（`defaults: []` = default 集合为空，符合 v0.23.x） |
 
